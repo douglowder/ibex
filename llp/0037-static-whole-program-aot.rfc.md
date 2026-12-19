@@ -10,7 +10,7 @@
 then an owner decision the same day to make the `rules/NOT-DOING.md` scope trade now. SSA is
 the target backend. Every stage is dated and gated, and the C11 JS transpiler is deleted when
 SSA becomes the default.
-**Related:** LLP 0004, LLP 0005.006, LLP 0019, LLP 0019.003, LLP 0024, LLP 0029, LLP 0032
+**Related:** LLP 0004, LLP 0005.006, LLP 0019, LLP 0019.003, LLP 0024, LLP 0029, LLP 0032, LLP 0032.009
 
 ---
 
@@ -80,6 +80,7 @@ All file references are to `main` at `f70d0655`.
 | SSA in AOT mode | `from_pgo` fills 2 of 23 snapshot fields. Speculation is gated on `live_realm`. Interpreter speed with no live feedback (`mixHash` 57 ms vs 56 ms), against 6 ms for `--jit` on the same compiler. | `snapshot.rs:71-200`, `build_inline.rs:67-68`, LLP 0029 §7.3 |
 | SSA AOT gaps | Silent refusals. `PutGlobalById` and some opcodes always deopt. Direct calls are jit-only, so calls go through `CallSlow`. Single-frame deopt. No backoff outside `feature = "jit"`. Selection and text budget ignored. | `main.rs:590,617`, `build.rs:932-940,1462-1469`, `x86_64_call.rs:201`, `hir.rs:206-210`, `jit_rt.rs:465-520` |
 | Live snapshots | `FeedbackSnapshot::capture_live` already records what the JIT speculates on | `snapshot.rs:204` |
+| Why the JIT barely helps real apps | Over seven apps in steady state the JIT is 1.3× faster than the interpreter and 3.9× behind Bun. It compiles 1–5% of hot functions in call-heavy apps. 77% of samples stay in the interpreter loop and 4% in JIT code. Forcing every hot function to compile leaves steady state unchanged: generic compiled code is no faster than the interpreter, and some apps exit constantly. | [LLP 0032.009 §60](0032.009-jit-measurements-from-stage53.research.md#60-why-the-jit-barely-speeds-up-real-applications-on-an-m1-max-2026-12-19) |
 | Frozen built-ins | Lockdown on by default | `vm_config.rs:113`, `lockdown.rs:430-501` |
 | Trust | `ibex-aot`, `ibex-ssa` and emitted code are outside the verified boundary | `TCB.md` §1 |
 
@@ -163,6 +164,15 @@ Definitions:
 - **W** is the warm `--jit` total with compile time removed. It is what this compiler reaches
   with live feedback.
 - The gap is **G = J − W**. **A** is the fact-addressable share of J.
+
+**Preliminary result** (2026-12-19, [LLP 0032.009 §60](0032.009-jit-measurements-from-stage53.research.md#60-why-the-jit-barely-speeds-up-real-applications-on-an-m1-max-2026-12-19)).
+On an M1 Max across seven apps, W was 263.5 ms against an interpreter J of 343.5 ms, so G is
+about 23% of J. C11 AOT was not measured. G is small for a different reason than this stage
+assumed: `ibex-ssa` cannot yet make generic code faster than the interpreter, even with live
+feedback. Facts in Stage B are worth only what the compiler does with them. Until compiled
+generic code beats the interpreter, Stage B's ceiling is capped by that work, not by analysis
+precision. That work is inline caches in compiled code, direct calls between compiled
+functions, small-callee inlining, and exit-storm control (§60.6).
 
 **Stop** Stage B if G < 15% of J, or A < 30%. Stage S and the backend replacement still go
 ahead for the Clang-free and one-compiler unblocks, but without the facts work.

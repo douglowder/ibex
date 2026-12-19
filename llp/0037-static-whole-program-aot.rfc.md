@@ -170,9 +170,9 @@ On an M1 Max across seven apps, W was 263.5 ms against an interpreter J of 343.5
 about 23% of J. C11 AOT was not measured. G is small for a different reason than this stage
 assumed. On real apps, compiled code rarely runs. Unsupported operations exit on every call, and
 hot callees are retired after exits that recompiling cannot remove (§60.7). Facts in Stage B are
-worth only what compiled code does with them. Stage B therefore waits on Stage 3 of
-[LLP 0032.010](0032.010-making-compiled-code-run-on-real-applications.rfc.md), which measures
-whether generic compiled code beats the interpreter once it runs.
+worth only what compiled code does with them. Stage B therefore waits on Stage 1 of
+[LLP 0032.010](0032.010-making-compiled-code-run-on-real-applications.rfc.md), a spike that
+measures whether generic compiled code beats the interpreter once it runs.
 
 **Stop** Stage B if G < 15% of J, or A < 30%. Stage S and the backend replacement still go
 ahead for the Clang-free and one-compiler unblocks, but without the facts work.

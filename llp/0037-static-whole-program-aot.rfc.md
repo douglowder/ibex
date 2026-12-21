@@ -17,19 +17,22 @@ SSA becomes the default.
 ## 1. Summary
 
 **Priority set by the owner on 2026-12-21.** [LLP 0037.000](0037.000-true-bun-style-aot.rfc.md#current-priority)
-leads the project. Start with its §19 experiments on whole execution paths.
-Keep optimized C11 as the performance control throughout. The stages below
-govern backend migration. Reaching C11 parity answers the migration question.
-The application comparison against native Bun decides execution performance.
+sets the application goals. Pursue the [Ibex4 optimizer redesign](0037.000.000-ibex4-execution-architecture.rfc.md)
+inside Ibex3 as the main engineering effort. The four stages below govern
+backend migration. Work on whole-program analysis, internal calls and recovery
+can start before SSA reaches C11 parity. Measure it against optimized C11
+and judge suite performance against native Bun.
 
 Bun now has a true ahead-of-time compiler (`bun compile`, experimental). It compiles the whole
 program and its reachable npm code to machine code at build time. It uses no profile, no
 runtime JIT and no C compiler. A whole-program analysis ("Link") chooses layouts, call targets
 and what to speculate on.
 
-This RFC builds the equivalent on Ibex. Bytecode (`.ibc`) feeds a whole-program analysis, which
-feeds the existing `ibex-ssa` compiler, which writes a `.o` linked with the AOT runtime. The
-C11/Clang JS transpiler retires when SSA reaches parity.
+The migration baseline takes verified bytecode through `ibex-ssa` to a native
+object linked with the AOT runtime. Ibex4 may replace the optimizing passes
+and their internal representation while retaining those input and output
+contracts. Retire the JS C11 transpiler only at the [default switch](#93-default-switch-and-deletion)
+after the full Gate C passes.
 
 Ibex already has:
 - one verified `.ibc` per bundle
@@ -105,9 +108,17 @@ with the SSA object emitter. By owner decision, no doing-list item was retired. 
 leaves stay. The C11 JS transpiler, including the typed tier and `closed_world.rs`, is deleted
 in the same change that makes SSA the default (Stage C). That follows "Delete; don't
 deprecate." C11 may keep improving until then. Stage C measures parity against C11 as it
-stands at that point.
+stands at that point. Freeze the optimized C11 control for each experiment.
+Archive the source, flags, profiles, runtime and binaries so comparisons
+remain repeatable after the switch.
 
 ## 5. Decisions
+
+These decisions govern the migration baseline. The [Ibex4 experiment](0037.000.000-ibex4-execution-architecture.rfc.md#4-make-recovery-the-first-deliverable)
+can change how optimized code represents internal calls and reconstructs
+logical frames. Preserve the public VM interface, live guards on predictions,
+exact effects, fuel and suspension. A new proof rule or a change to production
+exit policy needs an explicit decision before adoption.
 
 1. **Predictions only.** No fact from Link or a profile removes a check. Facts choose which
    guard to emit and which fast path follows it. Checks are removed only by intra-function

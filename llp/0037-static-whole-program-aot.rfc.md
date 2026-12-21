@@ -16,6 +16,12 @@ SSA becomes the default.
 
 ## 1. Summary
 
+**Priority set by the owner on 2026-12-21.** [LLP 0037.000](0037.000-true-bun-style-aot.rfc.md#current-priority)
+leads the project. Start with its §19 experiments on whole execution paths.
+Keep optimized C11 as the performance control throughout. The stages below
+govern backend migration. Reaching C11 parity answers the migration question.
+The application comparison against native Bun decides execution performance.
+
 Bun now has a true ahead-of-time compiler (`bun compile`, experimental). It compiles the whole
 program and its reachable npm code to machine code at build time. It uses no profile, no
 runtime JIT and no C compiler. A whole-program analysis ("Link") chooses layouts, call targets

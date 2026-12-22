@@ -1,6 +1,7 @@
 # C11 typed-array reduction changes JavaScript addition order
 
-**Status:** Open
+**Status:** Closed
+**Resolution:** Leave general loop-carried arithmetic ordered in both C11 typed emitters and check cancellation against the interpreter across fuel grants.
 **Systems:** AOT, Compiler, Benchmarks
 **Author:** Codex
 **Date:** 2026-12-22
@@ -8,7 +9,7 @@
 On Apple M1 Max, the workspace release compiler produces
 `-125000000000002880000`. Node 26.15 produces `-125000000000000000000`.
 The difference also occurs with the frozen Ibex3 compiler used for
-[LLP 0038.006](../llp/0038.006-spatial-callbacks-and-allocation.research.md).
+[LLP 0038.006](../../llp/0038.006-spatial-callbacks-and-allocation.research.md).
 
 Save this as `mini.mjs`.
 

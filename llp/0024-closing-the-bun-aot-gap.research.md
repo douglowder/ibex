@@ -334,3 +334,57 @@ while preserving the sequence of additions. On three programs across 28
 fuel settings, the fix reduced mismatches against Node from 37 to zero
 with all 84 fuel totals unchanged. The regression test is
 `typed_reductions_keep_javascript_addition_order_across_chunks`.
+
+## 14. Automatic typed regions and their costs (2026-12-22)
+
+A follow-up on an Apple M1 Max ran ten frozen applications against
+compiled Bun canary `eb769f9e4`. Counting one warm batch per application,
+the median paired excesses of ordered Ibex3 C11 summed to 221 ms.
+Prettier contributed 36%, Protocols 16%, MiniSearch 12% and Spatial 10%.
+All ten were slower than Bun. Changed Prettier and Protocols inputs
+still had the two largest deficits among the three changed bundles.
+
+In separate isolated experiments, a pass over the Ibex3 bytecode graph
+generated checked C for supported paths without using guest names or
+preset byte offsets. The static version kept short arithmetic leaves
+in native doubles, reused checked field and callee facts and restored
+typed writes in reverse order before returning to the original body
+on a failed guard or poll. Observations of typed view kinds and call
+targets helped most in FFT. Both versions checked assumptions at run
+time.
+
+| Process instructions saved against the matching stock executable | Static | Profiled |
+|---|---:|---:|
+| Spatial | 18.6% | 21.3% |
+| Spatial, alternate | 18.0% | 20.6% |
+| FFT | 3.7% | 15.3% |
+| FFT, changed signal | 3.7% | 15.3% |
+| wgpu-matrix | 69.6% | 73.3% |
+
+The automatic pass could compile the edge helper. Unsupported effects
+still blocked the complete insertion loop. With the manual insertion
+prototype in §13, nearest-point queries, RBush bulk load and range
+queries accounted for 68–73% of remaining time over Bun canary
+`a4f705de7`. Retaining signed edges and unsigned vertex indices in
+the existing read-only walk saved 42% of the nearest phase. On three
+inputs without phase timers the whole application's cycles fell
+11.9%, 14.7% and 11.4%. This treatment kept the same prefix commit,
+replay and budget boundaries. These results overlap with the automatic
+experiment and cannot be added to it.
+
+A different tradeoff appeared in the slot decoder. Guarding common
+tags at a small set of hot sites and outlining cold sites reduced
+guest object text 8.7–11.3% across four applications and their alternate
+inputs. Instruction savings were only 0.7–1.9%. Boxed numbers accounted
+for over one fifth of the traced inline own-property reads in Spatial
+and MiniSearch and under 0.4% in each of the other eight applications.
+
+Keep the ordered arithmetic default from §13. An exact binary-grid
+check on at most 512 terms halved the time for 16-bit PCM in dsp.js
+RMS. It rejected the 24-bit recording, and none of the 13 application
+bundles contained an eligible emitted recurrence. The unchecked
+version changed 64 recorded 24-bit results.
+
+These are desktop research prototypes. Host contention affected
+elapsed times. The raw blocks and replay instructions are in the local
+`target/bun-aot-0038.007/` package.

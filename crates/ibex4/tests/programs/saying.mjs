@@ -1,0 +1,7 @@
+// Messages that describe a value run nothing of the program, not even for an error with a name or message that would.
+const t = (n, f) => { let r; try { r = f(); } catch (e) { r = e.name + ': ' + e.message; } console.log(n, r); };
+const loud = { toString() { console.log('ran'); return 'loud'; } };
+class Mine extends Error { get message() { console.log('ran message'); return 'mine'; } }
+class Named extends Error { constructor(m) { super(m); this.name = 'Named'; } }
+const list = [new Error('plain'), new TypeError(''), new Mine('x'), new Named('n'), Object.assign(new Error('a'), { message: loud }), Object.assign(new Error('b'), { name: loud }), Object.assign(new Error('c'), { name: undefined, message: undefined }), Object.assign(new Error('d'), { name: 5, message: null }), Object.assign(new Error('e'), { name: '' }), Object.assign(new Error('f'), { message: [1, loud] }), new Error(), loud, { message: 'm', name: 'n' }];
+for (const x of list) { t(1, () => new Map(5, x).size + [1].sort(x)); t(2, () => Map.groupBy([1], x)); t(3, () => new Map([[1, 2], x === loud ? 5 : 'q' + typeof x]).size); t(4, () => [...x]); t(5, () => { const [y] = x; }); t(6, () => x()); t(7, () => 1 in 5 || x); t(8, () => 'a' in x); t(9, () => new Set().has(x) || x.y.z); t(10, () => [1, 2].map(x)); t(11, () => { throw x === loud ? new Error('l') : x; }); t(13, () => ({}) instanceof x); t(14, () => { for (const y of x); }); t(15, () => new Promise(x)); }

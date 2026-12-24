@@ -1,0 +1,35 @@
+// Variables shared with closures, and reading or writing them too early.
+const show = (...a) => console.log(...a);
+const t = (n, f) => { try { show(n, f()); } catch (e) { show(n, e.name, e.message); } };
+const scan = (s) => { let i = 0; const peek = () => s[i], next = () => s[i++], skip = () => { while (peek() === ' ') i++; }; const out = []; for (skip(); i < s.length; skip()) { let w = ''; while (i < s.length && peek() !== ' ') w += next(); out.push(w); } return out; };
+show(scan('  ab c  def '));
+t('counter', () => { let n = 0; const up = () => ++n, get = () => n; up(); up(); n += 10; return [up(), get(), n]; });
+t('late', () => { const f = () => x; let x = 1; x++; return f(); });
+t('too early', () => { const f = () => x; const y = f(); let x = 1; x++; return y; });
+t('own read', () => { const y = x + 1; let x = 1; return [y, x]; });
+t('own read of a cell', () => { const y = x + 1; let x = 1; const f = () => x++; return [y, f()]; });
+t('own write', () => { x = 5; let x; return x; });
+t('own write of a cell', () => { x = 5; let x; const f = () => x++; return f(); });
+t('in itself', () => { let x = x + 1; return x; });
+t('in a closure in itself', () => { let x = (() => x)(); return x; });
+t('hoisted', () => { const r = [f()]; let x = 3; function f() { try { return x; } catch (e) { return e.name; } } x++; r.push(f()); return r; });
+t('switch', () => [0, 1, 2].map((n) => { try { switch (n) { case 0: let x = 'zero'; return x; case 1: return x; default: x = 5; return x; } } catch (e) { return e.message; } }));
+t('switch cells', () => [0, 1, 2, 3].map((n) => { try { let f; switch (n) { case 0: let x = 'zero'; case 1: f = () => x; break; case 2: x = 1; break; default: f = () => (x = 5); } return f(); } catch (e) { return e.message; } }));
+t('loop', () => { const fs = []; for (let i = 0; i < 3; i++) { let k = i * 10; fs.push(() => k++ + i); k++; } return fs.map((f) => [f(), f()].join()).join(' '); });
+t('loop twice', () => { const out = []; for (let i = 0; i < 2; i++) { try { out.push(x); } catch (e) { out.push(e.message); } let x = i; out.push(x); } return out; });
+t('for of', () => { const fs = []; for (const x of [1, 2]) { let y = x; fs.push(() => (y += x)); } return fs.map((f) => f() + f()); });
+t('params', () => { const f = (a, b = 2, { c, d = 4 } = { c: 3 }, ...e) => { const g = () => [a++, b++, c++, d++, e.push(1)]; g(); return [a, b, c, d, e, g()]; }; return [f(1), f(5, 6, { c: 7 }, 8, 9)]; });
+t('missing param', () => { const f = (a) => { const g = () => a; a ??= 'none'; return g(); }; return [f(), f(1), f(null)]; });
+t('params early', () => { const f = (a = () => b, b = 2) => { b++; return a(); }; return f(); });
+t('destructured', () => { let { a, b: [c, d = 5] } = { a: 1, b: [2] }, [e] = 'xy'; const f = () => { a += c; d++; e += 'z'; }; f(); f(); return [a, c, d, e]; });
+t('no value', () => { let x; const f = () => (x = (x ?? 0) + 1); f(); f(); return x; });
+t('catch', () => { try { throw 1; } catch (e) { const f = () => e++; f(); return f() + e; } });
+t('class', () => { let n = 0; const inc = () => { n += 1; return n; }; const o = { get: () => n, inc }; o.inc(); return o.inc() + o.get(); });
+t('var', () => { const f = () => v; const a = f(); var v = 1; v++; return [a, f()]; });
+t('nested', () => { let a = 1; const f = () => { let b = a; const g = () => { a += b; b++; return a; }; return g() + g(); }; return [f(), f(), a]; });
+t('try', () => { let n = 0; const f = () => { n++; if (n === 2) throw new Error('two'); }; try { f(); let m = n; const g = () => m++; g(); f(); return m; } catch (e) { return [e.message, n]; } finally { n = 50; f(); show('n', n); } });
+function* gen() { let i = 0; const up = () => i++; while (i < 3) { yield i; up(); let j = i; const k = () => j++; k(); yield j + k(); } } show([...gen()]);
+(async () => { let i = 0; const up = () => i++; await null; up(); let j = i; const k = () => (j += 2); await k(); show('async', i, j, k()); })();
+for (let i = 0; i < 2; i++) { let top = i; const f = () => top++; f(); show('top', top, f()); }
+const big = () => { let i = 2147483640; const up = () => i++; for (let k = 0; k < 20; k++) up(); return i; }; show(big());
+const half = () => { let i = 0; const up = (d) => { i += d; }; up(1); up(0.5); up(-2); return [i, i | 0]; }; show(half());

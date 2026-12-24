@@ -1,0 +1,16 @@
+[package]
+name = "ibex4-rt"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+# There's no standard library here, so no test harness either.
+test = false
+doctest = false
+
+[dependencies]
+ibex4-abi = { path = "../abi" }
+ibex4-regex = { path = "../regex" }

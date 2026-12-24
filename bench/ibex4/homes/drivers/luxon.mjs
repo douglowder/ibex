@@ -1,0 +1,3 @@
+import {DateTime,Duration,Interval} from 'PKGS/luxon/package/build/es6/luxon.mjs';
+async function benchRun(){ let s=0; let d=DateTime.fromISO('2026-01-15T10:00:00Z',{zone:'utc',locale:'en-US'}); for(let i=0;i<1500;i++){ const e=d.plus({days:i,hours:i%24}).startOf(i%2?'week':'month'); s+=e.toMillis()%9973+e.toISO().length+e.toFormat('yyyy-MM-dd HH:mm').length+e.diff(d,['months','days']).toObject().days+Interval.fromDateTimes(d,d.plus({days:1+i%9})).length('hours')+Duration.fromObject({hours:i}).shiftTo('days','hours').days; } return s.toFixed(3); }
+const __checks=[]; for (let __i=0; __i<30; __i++) { __checks.push(await benchRun(__i)); } console.log(JSON.stringify([__checks,[]]));

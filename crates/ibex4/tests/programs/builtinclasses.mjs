@@ -1,0 +1,11 @@
+// The constructors of built-in values, and `Object` as a value.
+const log = (...a) => console.log(...a);
+log([1].constructor === Array, {}.constructor === Object, 'a'.constructor === String, (5).constructor === Number, true.constructor === Boolean, /a/.constructor === RegExp, new Map().constructor === Map, new Set().constructor === Set, new Uint8Array(1).constructor === Uint8Array, Promise.resolve().constructor === Promise);
+const kinds = [[1], { a: 1 }, 'a', 5, false, /a/, new Map(), new Set(), new Uint8Array(1), new TypeError('x'), new Error('y')]; log(kinds.map((x) => x.constructor.name).join()); class Foo { constructor() { this.a = 1; } } log([new Foo(), {}, []].map((x) => x.constructor === Object).join());
+const isPlain = (v) => v !== null && typeof v === 'object' && v.constructor === Object; log([{}, { a: 1 }, [], null, 5, new Foo(), new Map(), JSON.parse('{"a":1}'), JSON.parse('[1]')].map(isPlain).join());
+const isObj = (v) => v instanceof Object; log([{}, [], null, 5, 'a', new Foo(), new Map(), () => 1, Object.create(null), undefined, /a/, new Error('x')].map(isObj).join());
+const merge = (a, b) => { const out = { ...a }; for (const [k, v] of Object.entries(b)) out[k] = v?.constructor === Object && out[k]?.constructor === Object ? merge(out[k], v) : v; return out; }; log(merge({ a: { x: 1 }, b: 2, l: [1] }, { a: { y: 2 }, c: null, l: [2] }));
+for (const f of [() => { null.x; }, () => { throw new RangeError('r'); }, () => { throw new Foo(); }, () => JSON.parse('{')]) try { f(); } catch (e) { log(e.constructor === TypeError, e.constructor.name, e.constructor === Foo); }
+log(Object(5 > 3 ? { z: 1 } : null), Object(null), new Object(), typeof Object, Object.name, Object, [Object, Array, Map].map((c) => c.name)); const types = new Map([[Object, 'object'], [Array, 'array']]); log(types.get({}.constructor), types.get([].constructor), types.get(''.constructor));
+const o = { constructor: 'own' }; log(o.constructor, 'constructor' in {}, Object.hasOwn({}, 'constructor'), Object.hasOwn(o, 'constructor'), Object.keys(o)); const g = 'ab'.match(/(?<x>a)/).groups; log(g.constructor, g instanceof Object); const n = Object.create(null); log(n.constructor, n instanceof Object);
+try { log(new Foo().constructor.missing, new Foo().constructor.name.length); } catch (e) { log(e.message); }

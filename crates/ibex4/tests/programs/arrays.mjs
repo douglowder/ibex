@@ -1,0 +1,22 @@
+// Arrays: element kinds, growth, holes, and every method.
+const a = [1, 2, 3]; a.push(4); a.push(5, 6); console.log(a, a.length, a.pop(), a.shift(), a, a.unshift(0, 1), a, a[10], a[-1], a.at(-1));
+const f = [1.5, 2.5]; f.push(3); f[0] = -0; console.log(f, 1 / f[0]); const m = [1, "two", null, undefined, { x: 1 }, [2], true, 2.5]; console.log(m, m.length);
+const h = []; h[3] = 1; console.log(h, h.length, h[0], 0 in h, 3 in h); h.length = 1; console.log(h); h.length = 0; console.log(h, h.pop(), h.shift());
+console.log([3, 1, 2].sort(), [3, 1, 10, 2].sort(), [3, 1, 10, 2].sort((x, y) => x - y), ["b", "a", "c"].sort(), [3, 1, 2].sort((x, y) => y - x), [undefined, 3, 1].sort());
+const big = []; for (let i = 0; i < 1000; i++) big.push((i * 7919) % 1000); big.sort((x, y) => x - y); let ok = true; for (let i = 1; i < 1000; i++) ok = ok && big[i - 1] <= big[i]; console.log(ok, big[0], big[999]);
+const people = [{ n: "a", v: 2 }, { n: "b", v: 1 }, { n: "c", v: 2 }, { n: "d", v: 1 }]; console.log(people.sort((x, y) => x.v - y.v).map((p) => p.n).join(""));
+console.log(a.map((x) => x * 2), a.map(String), a.filter((x) => x % 2), a.reduce((s, x) => s + x, 0), a.reduce((s, x) => s + x), a.reduce((s, x) => s + x, ""), a.some((x) => x > 4), a.every((x) => x > 4), a.find((x) => x > 2), a.find((x) => x > 99), a.findIndex((x) => x > 2), a.findIndex((x) => x > 99));
+let seen = ""; a.forEach((x, i, all) => { seen += x + ":" + i + "/" + all.length + " "; }); console.log(seen);
+console.log(a.slice(1), a.slice(-2), a.slice(1, -1), a.slice(), a.concat([7, 8], 9), a.join("-"), a.indexOf(3), a.indexOf(99), a.includes(3), a.includes(NaN), [NaN].includes(NaN), [NaN].indexOf(NaN), [...a].reverse(), a.lastIndexOf(1));
+const sp = [1, 2, 3, 4, 5]; console.log(sp.splice(1, 2), sp, sp.splice(1, 0, "a", "b"), sp, sp.splice(-1), sp, sp.splice(1), sp);
+console.log([...a, ...[1.5], ..."hi"], [...new Set([1, 1, 2])], Array.isArray(a), Array.isArray({}), new Array(3).fill(0), new Array(3), Array(2, 3), [, 1], [1, , 2]);
+console.log([[1, 2], [3, [4]]].flat(), [1, 2].flatMap((x) => [x, x * 2]), Array.from({ length: 3 }, (_, i) => i * i), Array.from("abc"), Array.from([1, 2], (x) => x + 1), Array.from(new Map([[1, 2]])));
+const [p, , q = 9, ...r] = [1, 2, undefined, 4, 5]; console.log(p, q, r); let u = 1, v = 2; [u, v] = [v, u]; console.log(u, v);
+const grid = []; for (let y = 0; y < 3; y++) { const row = []; for (let x = 0; x < 3; x++) row.push(x * y); grid.push(row); } console.log(grid, grid[2][2], grid[1]?.[1], grid[5]?.[1]);
+for (const [i, x] of ["p", "q"].entries()) console.log(i, x); for (const i of ["p", "q"].keys()) console.log(i); for (const [k, w] of Object.entries({ a: 1 })) console.log(k, w);
+const t = new Float64Array(4); t[0] = 1.5; t[9] = 3; const u8 = new Uint8Array([1, 256, -1, 3.7]); const c8 = new Uint8ClampedArray([300, -5, 1.5, 2.5]); console.log(t, t.length, t[9], u8, c8, new Int32Array(2), new Int16Array([40000]), new Uint32Array([-1]), new Float32Array([0.1]));
+let ts = 0; for (const x of u8) ts += x; for (let i = 0; i < u8.length; i++) ts += u8[i]; console.log(ts, u8.subarray(1, 3), u8.slice(1), u8.indexOf(3)); u8.set([9, 8], 1); console.log(u8); u8.fill(7); console.log(u8);
+const oob = [1, 2, 3]; let sum = 0; for (let i = 0; i <= 3; i++) sum += oob[i]; console.log(sum); oob[1] = "s"; console.log(oob); oob[5] = 1; console.log(oob);
+const o = [1, 2]; o[1.5] === undefined && console.log("no such index"); o["1"] = 5; console.log(o); function last(l) { return l[l.length - 1]; } console.log(last([1, 2, 3]), last("abc"), last([]));
+function shrink(l) { let n = 0; for (let i = 0; i < l.length; i++) { if (i === 1) l.pop(); n += l[i]; } return n; } console.log(shrink([1, 2, 3, 4]));
+const stack = []; for (let i = 0; i < 100; i++) { stack.push(i); if (i % 3 === 0) stack.pop(); } console.log(stack.length, stack[10]);

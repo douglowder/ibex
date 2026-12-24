@@ -1,0 +1,23 @@
+// Patterns known while compiling, which become machine code.
+const show = (re, ...all) => { for (const s of all) { const m = re.exec(s); console.log(String(re), JSON.stringify(s), m === null ? 'none' : m.index + ' ' + JSON.stringify([...m])); } };
+show(/abc/, 'abc', 'xxabcx', 'ab', '', 'ababc', 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabc');
+show(/a+b/, 'aaab', 'aaac', 'caaaab', 'b');
+show(/(\d+)-(\d+)/, '12-34', 'x1-2y', '12-', '--1-22--');
+show(/^(\w+)\s*=\s*(.*)$/, 'a = b c', 'name=value', ' x=1', 'x', 'x  =  ');
+show(/(a)|b(c)/, 'a', 'bc', 'xbc', 'b', 'zzzza');
+show(/<(.+?)>/, '<a>', '<>', 'x<abc>d>', '<a', '<<>>');
+show(/"(?:[^"\\]|\\.)*"/, '"a"', 'x"a\\"b"c"', '"abc', '""', '"\\"');
+show(/(\w+)@(\w+)\.com/, 'joe@example.com', 'x@y.org a@b.com', '@.com');
+show(/\bfoo\b/, 'foo', 'a foo b', 'afoo foo', 'foobar', 'foo_ foo.');
+show(/(?:ab){2,3}c/, 'ababc', 'abc', 'abababc', 'ababababc', 'xababx');
+show(/(a*)(a)/, 'aaa', 'a', 'b');
+show(/x(?=y)/, 'xy', 'xz', 'xzxy');
+show(/x(?!y)/, 'xy', 'xz', 'xyx');
+show(/(?<=\$)\d+/, '$12', '12', 'a$3', '$');
+show(/(?<!\$)\b\d+/, '$12', '12', 'a$3 4', '$');
+show(/^\s+|\s+$/, '  a', 'a  ', 'a b  ', 'ab');
+show(/[^a]/, 'aaab', 'aaaa', '', '\0', 'aa\0');
+show(/a.c/, 'abc', 'a\nc', 'a\0c', 'ac');
+show(/a[^]c/, 'abc', 'a\nc', 'a\0c', 'ac');
+show(/colou?r/i, 'Color', 'COLOUR', 'colr');
+show(/(\d+)(?:px|em)?$/, '12px', '3em', '4', '5pt', '12px ');

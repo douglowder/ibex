@@ -1,0 +1,18 @@
+// Overridden names and messages.
+class D extends Error { get name() { return 'Dee'; } } const d = new D('x'); console.log(d.name, String(d), Object.keys(d), Object.hasOwn(d, 'name'), 'name' in d);
+class F extends Error { get message() { return 'got'; } } console.log(new F().message, new F('own').message, Object.hasOwn(new F(), 'message'), Object.hasOwn(new F('a'), 'message'), String(new F()));
+class G extends Error { constructor(m) { super(m); this.info = this.name + ':' + this.message; this.name = 'Gee'; this.message = 'G ' + this.message; } } for (const g of [new G('x'), new G()]) console.log(g.info, g.name, g.message, Object.keys(g), JSON.stringify(g), String(g));
+class H extends Error { constructor(m) { super(m); this.setup(); } setup() { this.name = 'Set'; this.extra = 1; } } console.log(Object.keys(new H('x')), String(new H('x')), { ...new H('x') });
+class I extends G { constructor() { super('deep'); this.name = 'Eye'; this.last = true; } } console.log(Object.keys(new I()), new I().info, { ...new I() }, new I().name);
+class J extends Error { constructor(o) { super(o.message, o); Object.assign(this, o); } } console.log(Object.keys(new J({ message: 'm', a: 1, cause: 5 })), JSON.stringify(new J({ message: 'm', a: 1 })), new J({ a: 2 }).message === '');
+const copy = (e) => ({ ...e, name: e.name, message: e.message }); console.log(copy(new G('q')), copy(new Error('w')), copy(new RangeError()), copy(new I()));
+const e = new Error('first'); const { message, name, ...rest } = e; console.log(message, name, rest); e.message += '!'; console.log(Object.keys(e), e.message); delete e.message; console.log(e.message === '', Object.hasOwn(e, 'message')); e.message = 'again'; console.log(Object.keys(e), JSON.stringify(e));
+const t = new TypeError(); t.message = 'later'; console.log(Object.keys(t), String(t)); t.name = 'T'; console.log(Object.keys(t), String(t)); delete t.name; console.log(t.name, Object.keys(t)); delete t.stack; console.log(t.stack);
+const z = Object.freeze(new Error('ice')); for (const k of ['message', 'name', 'other']) try { z[k] = 1; } catch (x) { console.log(x.message.replace(/of object.*/, 'of')); }
+const k = new Error('dyn'); for (const p of ['name', 'message', 'x']) k[p] = p + 1; console.log(Object.entries(k), String(k));
+Object.defineProperty(k, 'name', { value: 'Def' }); console.log(Object.keys(k), k.name); const l = new Error('l'); Object.defineProperty(l, 'name', { value: 'Def' }); console.log(Object.keys(l), l.name, String(l));
+class M extends Error { name = 'Em'; code; constructor(c) { super('msg'); this.code = c; } } const m = new M(4); console.log(Object.keys(m), JSON.stringify(m), m.name === 'Em', structuredCloneLike(m)); function structuredCloneLike(x) { return Object.fromEntries(Object.entries(x)); }
+for (const x of [new Error('a'), new M(1), new G('b'), new TypeError('c')]) switch (x.name) { case 'Error': console.log('plain'); break; case 'Em': console.log('em'); break; case 'Gee': console.log('gee'); break; default: console.log('other', x.name); }
+try { null.x; } catch (e) { console.log(Object.hasOwn(e, 'name'), e.name, Object.keys(e), { ...e }); e.name = 'Mine'; console.log(Object.keys(e)); }
+class N extends Error { message = 'field'; code = 2; } for (const n of [new N('k'), new N()]) console.log(Object.keys(n), n.message, JSON.stringify(n));
+class O extends Error { constructor(m) { super(m); this.show(); } show() { this.seen = this.message; } } class P extends O { message = 'later'; name = 'Pea'; } for (const p of [new P('k'), new P()]) console.log(Object.keys(p), p.message, p.seen, p.name, JSON.stringify(p));

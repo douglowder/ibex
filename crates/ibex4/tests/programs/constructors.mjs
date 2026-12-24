@@ -1,0 +1,12 @@
+// `constructor` and `new.target`.
+const log = (...a) => console.log(...a);
+class Shape { constructor(n) { if (new.target === Shape) throw new TypeError('Shape is abstract'); this.kind = new.target.name; this.n = n; } clone() { return new this.constructor(this.n); } get type() { return this.constructor.name; } static make(n) { return new this(n); } }
+class Sq extends Shape { static sides = 4; area() { return this.n * this.n; } } class Tri extends Shape { static sides = 3; area() { return this.n / 2; } }
+try { new Shape(1); } catch (e) { log(e.name, e.message); } const s = new Sq(3), t = new Tri(4); log(s, t.kind, s.type, s.constructor === Sq, s.constructor === Shape, t.constructor.sides, s.constructor.name);
+for (const x of [s, t, new Sq(5)]) log(x.constructor.name, x.constructor.sides, x.constructor === Sq, x.type, 'constructor' in x, Object.hasOwn(x, 'constructor'), Object.keys(x).join());
+class MyError extends Error { constructor(m) { super(m); this.name = this.constructor.name; } } class NotFound extends MyError { constructor(w) { super(`${w} not found`); this.what = w; } } class Plain extends MyError {}
+for (const f of [() => { throw new NotFound('x'); }, () => { throw new MyError('m'); }, () => { throw new Plain('p'); }]) try { f(); } catch (e) { log(e.name, e.message, String(e), e.constructor === NotFound, e.constructor.name, e instanceof MyError); }
+class E2 extends Error { constructor(m) { super(m); this.name = new.target.name; } } class E3 extends E2 {} log(new E2('a').name, new E3('b').name, `${new E3('c')}`);
+class Own { constructor() { this.constructor = 'mine'; this.t = new.target === Own; } } log(new Own().constructor, new Own().t); class Fld { f = new.target; g() { return new.target; } } log(new Fld().f, new Fld().g()); function plain() { return new.target; } log(plain());
+const same = (a, b) => a.constructor === b.constructor; log(same(s, new Sq(1)), same(s, t)); const names = {}; for (const x of [s, t, s]) names[x.constructor.name] = (names[x.constructor.name] ?? 0) + 1; log(names);
+const k = ['cons', 'tructor'].join(''); class Reg { constructor(id) { this.id = id; } } const reg = new Reg(7); log(reg[k] === Reg, reg.constructor); class Base2 { constructor() { this.made = new.target.name; } } class Mid2 extends Base2 { constructor() { const n = new.target; super(); this.mid = n === Mid2; } } class Low2 extends Mid2 {} log(new Mid2(), new Low2(), new Base2());

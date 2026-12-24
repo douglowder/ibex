@@ -1,0 +1,12 @@
+#!/bin/bash
+# Stands in for clang while ibex3c builds: strips the emitted C down to LEVEL with ablate.py, then compiles it.
+here=$(cd "$(dirname "$0")" && pwd)
+args=()
+for arg in "$@"; do
+  if [[ $arg == *.c ]] && grep -q ibex_aot_fn_8_body "$arg"; then
+    python3 -I "$here/ablate.py" "$LEVEL" "$arg" "$LADDER_OUT/$LEVEL.c" || exit 7
+    arg=$LADDER_OUT/$LEVEL.c
+  fi
+  args+=("$arg")
+done
+exec /usr/bin/clang "${args[@]}"

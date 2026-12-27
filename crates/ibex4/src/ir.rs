@@ -101,6 +101,8 @@ pub enum Rk {
     Plus(Arc<Rk>), Minus(Arc<Rk>), From(Arc<Rk>),
     /// The position of an iteration that isn't done.
     Index,
+    /// Its properties are gone through, and argument 1 is the name of one.
+    Lists,
     IsArray, NotArray, IsInstance, NotInstance,
     /// Objects that `typeof` calls "function", and the others.
     Callable, NotCallable,
@@ -159,6 +161,8 @@ pub enum Conv {
     Bits2F, F2Bits,
     /// How many bits are 0 before the first 1, and the bytes in the opposite order.
     Clz, Rev,
+    /// The bits of a single-precision number to a double, and back.
+    Half2F, F2Half,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cc {
@@ -298,6 +302,7 @@ pub enum Op {
 
     // ----- JavaScript level -----
     Str(Atom),
+    Sym(Atom),
     Undef,
     Null,
     Bool(bool),
@@ -308,6 +313,8 @@ pub enum Op {
     SetGlobal(u32),
     /// The declaration itself: ends the global's dead zone.
     InitGlobal(u32),
+    /// Where a `var` begins to be `undefined`, until its declaration runs.
+    Hoist(u32),
     NewCell,
     GetCell,
     SetCell,
@@ -359,6 +366,9 @@ pub enum Op {
     Builtin(Bi),
     /// Reading a name that doesn't exist: throws.
     NoName(Atom),
+    /// Something the compiler doesn't have yet, which it names. A program that gets here can't go on, unless there are
+    /// two arguments, and they're the same.
+    Stop(Atom),
     Regex(Atom, Atom),
     IterInit,
     IterDone,
@@ -385,12 +395,29 @@ pub enum Op {
     Step,
     /// Whether the caller allows that (see `abi::vm::MAY`).
     May,
+    /// Asks an asynchronous iteration for its next item, or to stop if this says so, and waits for the answer. After its
+    /// function is split: asks on behalf of the function's object. The name stands for the answer, as in `Park`.
+    Next(bool),
+    Ask(Atom, bool),
+    /// Gives whoever has waited longest for an async generator an item or, if this says so, what it returned.
+    Answer(bool),
+    /// The same with an exception.
+    Refuse,
+    /// Waits until an async generator is asked for more, unless somebody waits already, and gives what they sent. After
+    /// the generator is split: does somebody wait, what the first of them sent, and how to go on, which are like the
+    /// result of a `Mode`.
+    Turn,
+    Asked,
+    First(Atom),
+    FirstMode,
+    /// What came with a request that it waited for.
+    Got(Atom),
     NewPromise,
     Resolve,
     Reject,
     /// Gives a value, and gets the one that `next` was called with.
     Yield,
-    /// Straight after a `Yield`: 0 to go on, 1 to throw the value it gave, 2 to return it.
+    /// Straight after a `Yield`: 0 to go on, 1 to throw the value it gave, 2 to return it. After a `Turn`, as in `abi`.
     Mode,
     /// The end of the parameters, where a generator's object is made.
     Start,
@@ -465,7 +492,8 @@ pub enum Op {
     LdR(Mt, Alias),
     /// A comparison and the choice it makes: operands, then the two values.
     SelCmp(Cc, Rep),
-    SelCmpK(Cc, Rep, i64),
+    /// The flag adds one to the false arm at the result width.
+    SelCmpK(Cc, Rep, i64, bool),
     SelTag(Tag),
     /// Several comparisons at once: their operands in order. Then the same with two values to choose from.
     All(Chain),
@@ -491,7 +519,7 @@ impl Op {
     /// Does this JavaScript-level instruction give a value, rather than only doing something?
     pub fn gives(&self) -> bool {
         use Op::*;
-        !matches!(self, SlotStore(_) | Keep(_) | Begin | Fail | Park(_) | Step | Resolve | Reject | SetGlobal(_) | InitGlobal(_) | SetCell | SetProp(_) | DefProp(_) | SetElem | DefElem | DefMethod(..) | CopyProps | ArrPush | ArrSpread | IterClose | IterFail)
+        !matches!(self, SlotStore(_) | Keep(_) | Begin | Fail | Park(_) | Step | Resolve | Reject | Ask(..) | Answer(_) | Refuse | SetGlobal(_) | InitGlobal(_) | Hoist(_) | SetCell | SetProp(_) | DefProp(_) | SetElem | DefElem | DefMethod(..) | CopyProps | ArrPush | ArrSpread | IterClose | IterFail)
     }
 }
 
@@ -628,6 +656,10 @@ pub struct Gen {
     pub careful: bool,
     /// It stops to wait for promises, and only the runtime goes on with it.
     pub waits: bool,
+    /// An async generator, which answers one request after the other. Of its first two names, which nothing is stored
+    /// under, one stands for the items it gives and the other for the objects that say so. The fourth stands for what
+    /// it's sent.
+    pub stream: bool,
 }
 impl Gen {
     pub fn value(&self) -> Atom {
@@ -654,9 +686,18 @@ pub struct Func {
     pub sort: u32,
     /// Its name is only known when the program runs.
     pub nameless: bool,
+    /// It looks at `new.target`.
+    pub target: bool,
     /// Part of the library written in JavaScript. Such a function only uses positions where an array has elements,
     /// unless a callback changed the array. That is checked when it runs.
     pub ours: bool,
+    /// What a method calls itself that belongs to one of the language's own classes written in JavaScript.
+    pub native: Option<Atom>,
+    /// The scope it was written as, whether it runs at most once, and the scope of a function that has run once this
+    /// one returns.
+    pub scope: u32,
+    pub once: bool,
+    pub after: Option<u32>,
     /// How the program writes what a call calls or a loop goes over, for the error if it can't.
     pub said: FxHashMap<V, Atom>,
     /// Calls whose result is waited for at once, with what this function was told about going on.
@@ -681,7 +722,7 @@ pub struct Func {
 impl Func {
     /// Without a prototype, unlike what is written as `function` and isn't async, and unlike generators.
     pub fn bare(&self) -> bool {
-        self.sort == ibex4_abi::FN_ASYNC || self.sort == ibex4_abi::FN_PLAIN && matches!(self.kind, FnKind::Arrow | FnKind::Method)
+        matches!(self.sort, ibex4_abi::FN_ASYNC | ibex4_abi::FN_BOUND) || self.sort == ibex4_abi::FN_PLAIN && matches!(self.kind, FnKind::Arrow | FnKind::Method)
     }
     pub fn new(name: String, kind: FnKind) -> Func {
         Func {
@@ -693,7 +734,12 @@ impl Func {
             expects: 0,
             sort: 0,
             nameless: false,
+            target: false,
+            scope: u32::MAX,
+            once: false,
+            after: None,
             ours: false,
+            native: None,
             said: Default::default(),
             direct: Default::default(),
             blocks: vec![Block { insts: vec![], preds: smallvec![], term: Term::None, handler: None, cold: false }],
@@ -997,7 +1043,7 @@ impl Func {
                 let i = &self.insts[v as usize];
                 let mut op = format!("{:?}", i.op);
                 match &i.op {
-                    Op::GetProp(a) | Op::SetProp(a) | Op::DefProp(a) | Op::Str(a) | Op::DelProp(a) => {
+                    Op::GetProp(a) | Op::SetProp(a) | Op::DefProp(a) | Op::Str(a) | Op::Sym(a) | Op::DelProp(a) => {
                         op = format!("{}.{}", op.split('(').next().unwrap(), names(*a));
                     }
                     _ => {}
@@ -1323,11 +1369,16 @@ pub fn verify(f: &Func, after: &str) {
                     if !ok(x, p, usize::MAX) {
                         die(format!("phi v{v} uses v{x}, which doesn't reach b{p}"));
                     }
+                    // In registers, the upper half of anything smaller is zero.
+                    let same = if matches!(after, "preparing for registers" | "spilling") { (f.rep(x) == Rep::F64) == (f.rep(v) == Rep::F64) } else { f.rep(x) == f.rep(v) };
+                    if !same {
+                        die(format!("phi v{v} is {:?}, but v{x} is {:?}", f.rep(v), f.rep(x)));
+                    }
                 }
             } else {
                 head = false;
                 if let Some(x) = inst.a.iter().find(|&&x| !ok(x, b, i)) {
-                    die(format!("v{v} in b{b} uses v{x}, which doesn't reach it"));
+                    die(format!("v{v} in b{b} uses v{x} = {:?} {:?}, which doesn't reach it", f.op(*x), f.args(*x)));
                 }
             }
         }

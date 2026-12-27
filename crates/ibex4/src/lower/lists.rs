@@ -4,7 +4,6 @@
 
 use super::arrays::Elems;
 use super::*;
-use crate::builtins::Bi;
 use abi::Store;
 
 impl Low<'_> {
@@ -30,7 +29,7 @@ impl Low<'_> {
                     let d = s.data(p, e);
                     s.load(e, d, i)
                 };
-                self.either(ok, rep, read, |s| s.known(Known::Odd(abi::UNDEF), rep))
+                self.either(ok, rep, read, |s| s.missing(rep))
             }
             "shift" if a.is_empty() => {
                 let r = self.get(this, Rep::Ref);
@@ -48,7 +47,7 @@ impl Low<'_> {
                     s.rt(Rt::arr_shift, &[r]);
                     x
                 };
-                self.either(some, rep, take, |s| if used { s.known(Known::Odd(abi::UNDEF), rep) } else { NONE })
+                self.either(some, rep, take, |s| if used { s.missing(rep) } else { NONE })
             }
             "unshift" => {
                 let r = self.get(this, Rep::Ref);
@@ -60,7 +59,7 @@ impl Low<'_> {
             "splice" if !a.is_empty() && small(self, 0) && (a.len() == 1 || small(self, 1)) => {
                 let r = self.get(this, Rep::Ref);
                 let (at, cut) = (self.narrow(a[0]), if a.len() == 1 { self.i(i32::MAX as i64) } else { self.narrow(a[1]) });
-                let gone = match self.a.site(self.f, v, 0) {
+                let gone = match self.site(v, 0) {
                     Some(o) if used => {
                         let s = self.i(self.l.elem(o).array() as i64);
                         self.rt(Rt::arr_cut, &[r, at, cut, s])
@@ -71,7 +70,7 @@ impl Low<'_> {
                 return Some(gone);
             }
             "concat" => {
-                let to = self.a.site(self.f, v, 0)?;
+                let to = self.site(v, 0)?;
                 let list = |s: &Self, x: V| s.a.only_arrays(s.ty(x)) && matches!(s.elems(x), Some(Elems::Array { .. }));
                 let one = |s: &Self, x: V| !s.ty(x).objs.any() && !s.objs(x).iter().any(|&o| matches!(s.a.obj(o).kind, OKind::Array | OKind::Typed(_)));
                 if !a.iter().all(|&x| list(self, x) || one(self, x)) {

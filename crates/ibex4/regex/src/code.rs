@@ -103,7 +103,7 @@ pub fn compile(tree: &Node, flags: Flags, groups: usize, names: Names) -> Regex 
     let scans = c.sets.iter().map(Scan::new).collect();
     let first = (!empty).then(|| (first.clone(), Scan::new(&first)));
     let width = if flags.points() { None } else { width(tree) };
-    Regex { flags, groups, names, sure, width, code: c.code, sets: c.sets, scans, slots: c.slots as usize, runs: c.runs as usize, first, ends, run, anchored, native: 0 }
+    Regex { flags, groups, names, sure, width, code: c.code, sets: c.sets, scans, slots: c.slots as usize, runs: c.runs as usize, first, ends, run, anchored, native: [0; 2] }
 }
 
 /// Does a pattern refer to its groups?

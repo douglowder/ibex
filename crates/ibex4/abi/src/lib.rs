@@ -40,7 +40,12 @@ pub mod vm {
     pub const NARGS: u32 = 64;
     /// Where text that has just been added to goes on, and where its room ends.
     pub const TEXT: u32 = ARGS + 8 * NARGS;
-    pub const END: u32 = TEXT + 16;
+    /// In a program that checks itself: the runtime function that runs none of the program, counted from 1.
+    pub const QUIET: u32 = TEXT + 16;
+    /// The shape of the object whose names have just been listed for a `for-in` loop, if they are all its own and the shape
+    /// says that it has them. Otherwise 0.
+    pub const LISTS: u32 = QUIET + 8;
+    pub const END: u32 = LISTS + 8;
 }
 
 pub const GLOBALS: u32 = 1024;
@@ -49,6 +54,21 @@ pub const SHAPE_SHIFT: u32 = 8;
 pub const MAX_SHAPES: u32 = 1 << 15;
 /// How many steps from one shape to another each place in the program remembers. The first shape's number says where.
 pub const STEPS: u32 = 4;
+/// What a place that reads a property remembers: a few shapes, and where their objects have it.
+pub mod place {
+    /// How many entries there are: of a shape and where, or with a name as well, which makes them twice as long.
+    pub const SHAPES: u32 = 8;
+    pub const NAMES: u32 = 4;
+    /// Holds `undefined`, for objects that have nothing under the name.
+    pub const NOTHING: u32 = 64;
+    /// Does the runtime have this place on its list of those to clear when something changes that others inherit from?
+    pub const LISTED: u32 = 72;
+    /// What every object inherits under the name, if that's a built-in function.
+    pub const COMMON: u32 = 80;
+    pub const SIZE: u32 = 88;
+    /// Entries below this say how far into its extra storage an object has the property. Others are addresses.
+    pub const FAR: u32 = 1 << 16;
+}
 /// The strings of one byte, in order, and then the empty one. No others with the same text are ever made, so that
 /// comparing with one of these is comparing addresses.
 pub const CHARS: u32 = SHAPES + (MAX_SHAPES << SHAPE_SHIFT);
@@ -71,6 +91,10 @@ pub const H_META: u32 = 4;
 /// Survived a collection, so a store into it must be remembered. Cleared while it is in the remembered set.
 pub const META_NEEDS_BARRIER: u32 = 1;
 pub const META_OLD: u32 = 2;
+/// Not the collector's: something inherits from this object.
+pub const META_ABOVE: u32 = 4;
+/// In place of the prototype in a shape: each object says itself what it inherits from, under a name of its own.
+pub const INSIDE: u32 = UNDEF;
 
 /// Shapes the runtime depends on. The compiler numbers its own from `FIRST`.
 pub mod shape {
@@ -117,7 +141,17 @@ pub mod shape {
     /// Untyped elements whose numbers are tagged integers.
     pub const ARR_ANYI: u32 = 33;
     pub const TYPED: u32 = 34; // one per element type, in the order of `Typed`
-    pub const TYPED_END: u32 = 46;
+    pub const TYPED_END: u32 = 45;
+    pub const BUFFER: u32 = 45;
+    /// What the elements of typed arrays are in, by the byte.
+    pub const ELEM_BYTES: u32 = 46;
+    /// What the instances of a built-in class inherit from. The object says which class that is.
+    pub const STANDARD: u32 = 56;
+    pub const WEAK_MAP: u32 = 57;
+    pub const WEAK_SET: u32 = 58;
+    /// Their tables, which don't keep keys alive.
+    pub const WEAK: u32 = 59;
+    pub const PROXY: u32 = 60;
     /// A plain object with no properties.
     pub const PLAIN: u32 = 48;
     /// An error without properties, one per kind in the order of `ERRORS`.
@@ -153,6 +187,13 @@ pub enum Kind {
     Typed,
     Generator,
     Reaction,
+    /// An async generator's object.
+    Stream,
+    Buffer,
+    Standard,
+    WeakMap,
+    WeakSet,
+    Proxy,
 }
 
 /// How a property, element or variable is stored.
@@ -198,7 +239,7 @@ pub mod sh {
 }
 
 // Arrays: header, length, and the offset of element 0. The storage object that holds the elements starts
-// `ELEM_DATA` bytes before it: header, capacity, padding, elements. Typed arrays are the same.
+// `ELEM_DATA` bytes before it: header, capacity, padding, elements.
 pub const ARR_LEN: u32 = 8;
 pub const ARR_STORE: u32 = 12;
 pub const ARR_SIZE: u32 = 16;
@@ -208,6 +249,11 @@ pub const ELEM_DATA: u32 = 16;
 pub const NO_STORE: u32 = vm::END + ELEM_DATA;
 const _: () = assert!(NO_STORE <= GLOBALS);
 pub const MAX_LEN: u32 = 1 << 28;
+// Typed arrays start like arrays and also say which storage they look at, since it can begin anywhere before their first
+// element. An `ArrayBuffer` looks the same, with bytes for elements. Once there is one, the storage refers to it.
+pub const TYPED_OWNER: u32 = 16;
+pub const TYPED_SIZE: u32 = 24;
+pub const ELEM_BUFFER: u32 = 12;
 
 // Strings: header, length, hash, home, and where the characters are. They follow right away, padded with zeros to eight.
 // A long string can also be the end of another one and share its characters. Then it says which one in their place.
@@ -234,26 +280,80 @@ pub const IS_ATOM: u32 = 1 << 31;
 pub const PRIVATE: u32 = 1 << 19;
 pub const PRIVATE_METHOD: u32 = 1 << 20;
 pub const PRIVATE_STATIC: u32 = 1 << 21;
+/// Whether anybody has asked if built-in objects have something under a name, and that they don't.
+pub const ASKED: u32 = 1 << 30;
+pub const ORDINARY: u32 = 1 << 29;
 /// In a list of homes, which byte a name consists of, or 256 for the empty one.
 pub const CHAR_HOME: u32 = 20;
 /// The name has no home: every object keeps it in its extra storage.
 pub const NO_HOME: u32 = 0xFFFF;
+// Symbols: header, the text that describes one or `EMPTY`, then a hash and a home like a string's, and whether it's from
+// the registry. The hash is that of the reference to it, and no string is as long as the address of a text.
+pub const SYM_ABOUT: u32 = 8;
+pub const SYM_SHARED: u32 = 20;
+pub const SYM_SIZE: u32 = 24;
 // Ropes: header, length, hash, left, right. When flattened, right is zero and left is the flat string.
 pub const ROPE_LEFT: u32 = 16;
 pub const ROPE_RIGHT: u32 = 20;
 pub const ROPE_SIZE: u32 = 24;
 
-/// Methods and properties that JavaScript has and Ibex4 doesn't have yet, by class.
-pub const STANDARD: [(&str, &str); 8] = [
-    ("Typed", "buffer byteOffset byteLength BYTES_PER_ELEMENT"),
-    ("String", "isWellFormed normalize toLocaleLowerCase toLocaleUpperCase toWellFormed trimLeft trimRight"),
-    ("Map", "getOrInsert getOrInsertComputed"),
-    ("Set", "union intersection difference symmetricDifference isSubsetOf isSupersetOf isDisjointFrom"),
-    ("RegExp", "compile"),
-    ("Iterator", "return throw map filter take drop flatMap reduce toArray forEach some every find"),
-    ("Function", "bind name length prototype caller arguments"),
-    ("Object", "constructor isPrototypeOf propertyIsEnumerable toLocaleString __proto__ __defineGetter__ __defineSetter__"),
+/// The names that built-in classes have for their instances, in the order in which Node lists them. Not all of them work
+/// here yet. Nothing else is there, except what every object has.
+pub const OWN: [(&str, &str); 18] = [
+    ("Object", "constructor __defineGetter__ __defineSetter__ hasOwnProperty __lookupGetter__ __lookupSetter__ isPrototypeOf propertyIsEnumerable toString valueOf __proto__ toLocaleString"),
+    ("Function", "length name arguments caller constructor apply bind call toString"),
+    ("Array", "length constructor at concat copyWithin fill find findIndex findLast findLastIndex lastIndexOf pop push reverse shift unshift slice sort splice includes indexOf join keys entries values forEach filter flat flatMap map every some reduce reduceRight toReversed toSorted toSpliced with toLocaleString toString"),
+    ("Typed", "constructor buffer byteLength byteOffset length entries keys values at copyWithin every fill filter find findIndex findLast findLastIndex forEach includes indexOf join lastIndexOf map reverse reduce reduceRight set slice some sort subarray toReversed toSorted with toLocaleString toString"),
+    ("String", "length constructor anchor at big blink bold charAt charCodeAt codePointAt concat endsWith fontcolor fontsize fixed includes indexOf isWellFormed italics lastIndexOf link localeCompare match matchAll normalize padEnd padStart repeat replace replaceAll search slice small split strike sub substr substring sup startsWith toString toWellFormed trim trimStart trimLeft trimEnd trimRight toLocaleLowerCase toLocaleUpperCase toLowerCase toUpperCase valueOf"),
+    ("Number", "constructor toExponential toFixed toPrecision toString valueOf toLocaleString"),
+    ("Boolean", "constructor toString valueOf"),
+    ("Symbol", "constructor toString valueOf description"),
+    ("RegExp", "constructor exec dotAll flags global hasIndices ignoreCase multiline source sticky unicode unicodeSets compile toString test"),
+    ("Map", "constructor get set has delete clear entries forEach keys size values"),
+    ("Set", "constructor has add delete difference clear entries forEach intersection isSubsetOf isSupersetOf isDisjointFrom size symmetricDifference union values keys"),
+    ("WeakMap", "constructor delete get set has"),
+    ("WeakSet", "constructor delete has add"),
+    ("WeakRef", "constructor deref"),
+    ("Promise", "constructor then catch finally"),
+    ("Error", "constructor name message toString"),
+    ("ArrayBuffer", "constructor byteLength slice maxByteLength resizable resize transfer transferToFixedLength detached"),
+    ("Iterator", "constructor reduce toArray forEach some every find map filter take drop flatMap"),
 ];
+/// Those of these names that aren't methods. What an instance has there is looked up before its methods are.
+pub const VALUES: [&str; 18] = [
+    "length", "name", "message", "size", "description", "buffer", "byteLength", "byteOffset", "source", "flags", "global", "ignoreCase", "multiline", "sticky", "unicode", "unicodeSets",
+    "dotAll", "hasIndices",
+];
+/// The names that what the instances of a class inherit from has itself.
+pub fn own_names(class: &str) -> &'static str {
+    match class {
+        c if TYPED_NAMES.contains(&c) => "constructor BYTES_PER_ELEMENT",
+        c if c != "Error" && ERRORS.contains(&c) => "constructor name message",
+        c => OWN.iter().find(|x| x.0 == c).map_or("", |x| x.1),
+    }
+}
+/// Has the language a method like this for the instances of a class, or for every object?
+pub fn has_method(class: &str, is: impl Fn(&'static str) -> bool) -> bool {
+    OWN.iter().any(|(c, all)| (*c == class || *c == "Object") && all.split(' ').any(|n| is(n) && !VALUES.contains(&n)))
+}
+/// The class, if a name in the list of built-ins isn't a function's but that of what the class's instances inherit from.
+/// `Function.prototype` is a function.
+pub fn standard(name: &str) -> Option<&str> {
+    name.strip_suffix(".prototype").filter(|&c| c != "Function")
+}
+/// Where the methods of a class are listed: many classes share them.
+pub fn family(class: &str) -> &str {
+    if TYPED_NAMES.contains(&class) {
+        "Typed"
+    } else if ERRORS.contains(&class) {
+        "Error"
+    } else {
+        class
+    }
+}
+
+/// What typed arrays and buffers say about themselves.
+pub const ABOUT_BYTES: [&str; 7] = ["buffer", "byteOffset", "byteLength", "BYTES_PER_ELEMENT", "detached", "resizable", "maxByteLength"];
 
 /// The classes of errors. The runtime makes them by position in this list.
 pub const ERRORS: [&str; 7] = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"];
@@ -267,9 +367,10 @@ pub const NOT_TYPED: [&str; 9] = ["push", "pop", "shift", "unshift", "splice", "
 /// Those that change an array. Compiled code and the runtime know them by position in this list.
 pub const CHANGES: [&str; 9] = ["push", "pop", "shift", "unshift", "splice", "reverse", "sort", "fill", "copyWithin"];
 /// Functions of built-in classes that don't exist yet.
-pub const STATICS: [(&str, &str); 5] = [
-    ("Array", "fromAsync"), ("String", "fromCodePoint raw"), ("Promise", "any try"), ("Error", "captureStackTrace isError stackTraceLimit"),
-    ("Object", "getPrototypeOf setPrototypeOf getOwnPropertyNames getOwnPropertyDescriptor getOwnPropertyDescriptors getOwnPropertySymbols defineProperties seal preventExtensions"),
+pub const STATICS: [(&str, &str); 7] = [
+    ("Symbol", "iterator asyncIterator hasInstance isConcatSpreadable match matchAll replace search species split toPrimitive toStringTag unscopables dispose asyncDispose"),
+    ("Array", "fromAsync"), ("String", "fromCodePoint raw"), ("Promise", "any try"), ("Proxy", "revocable"), ("Error", "isError stackTraceLimit"),
+    ("Object", "setPrototypeOf getOwnPropertyNames getOwnPropertyDescriptor getOwnPropertyDescriptors seal preventExtensions"),
 ];
 /// Constants that belong to a class or an object.
 pub const CONSTANTS: [(&str, f64); 14] = [
@@ -318,17 +419,28 @@ pub struct Program {
     pub about: *const [u32; 2],
     /// Offset of each global variable, and its `Store`, plus `EARLY` or `MISSING`.
     pub globals: *const [u32; 2],
-    /// Prototype objects (the object, the one it inherits from, its class's name, 3), then the methods of prototypes
+    /// Prototype objects (the object, the one it inherits from, its class's name, 3 plus its place in `NATIVE` from
+    /// `NATIVE_SHIFT` on), then the methods of prototypes
     /// and classes (object, name, function, and 0, 1 for a getter, or 2 for a setter).
     pub methods: *const [u32; 4],
-    /// Patterns with machine code: the source, the flags as `Flags::bits` gives them, and where the code is.
-    pub patterns: *const [u32; 3],
+    /// Patterns that the compiler did something about: the source, the flags as `Flags::bits` gives them, where the
+    /// machine code is for text with one and with two bytes per character, or `NO_CODE`, and the same pattern without
+    /// names of Unicode properties, or 0.
+    pub patterns: *const [u32; 5],
+    /// Every symbol in the image.
+    pub symbols: *const u32,
     /// By number: each built-in function that the program can name, as the runtime calls it, or null, and the object for
     /// it in the image, or 0.
     pub builtins: *const [usize; 2],
     pub image_len: u32,
-    /// The name that `Symbol.iterator` is, or 0 if the program doesn't mention it.
+    /// The names that some of the language's own symbols are, or 0 if the program doesn't mention them.
     pub iterator: u32,
+    pub async_iterator: u32,
+    pub tag: u32,
+    /// The name under which an object keeps its prototype, or 0 if none does.
+    pub above: u32,
+    /// What the program's objects may have from parsed JSON, or 0 if nothing is checked: see `adopt`.
+    pub adopts: u32,
     pub nshapes: u32,
     pub natoms: u32,
     pub nhomes: u32,
@@ -338,12 +450,49 @@ pub struct Program {
     pub nglobals: u32,
     pub nmethods: u32,
     pub npatterns: u32,
+    pub nsymbols: u32,
     pub main: u32,
+}
+/// The types in the image that the runtime compares parsed JSON with. First comes the number of classes, then for each its
+/// prototype and its fields, and then for each role the fields of an object or the type of what's in a list.
+/// Fields are the type of whatever isn't named, how many names there are, and each name with its type, sorted by name.
+/// A type is a word with a bit for each kind of value, those below, and the number of texts if only a few are possible;
+/// the roles that an object and a list have, counted from 1, or 0; and those texts.
+pub mod adopt {
+    /// Objects that the program made itself.
+    pub const OWN: u32 = 1 << 10;
+    /// Parsed ones, and lists, without a role.
+    pub const DATA: u32 = 1 << 11;
+    pub const LISTS: u32 = 1 << 12;
+    pub const TEXTS: u32 = 16;
 }
 /// Added to the kind of a class: a function whose object holds properties, not captured variables.
 pub const KIND_CLASS: u32 = 1 << 8;
+/// The language's own classes that are written in JavaScript. `ShapeRec::error` has the place of one here, counted from 1.
+/// Those from the third on are for classes that extend them. All else uses built-in ones of the same names.
+pub const NATIVE: [&str; 7] = ["DataView", "Date", "Map", "Set", "WeakMap", "WeakSet", "String"];
+/// The number of the one for objects around texts. Their characters would count as properties, which nothing here knows.
+pub const NATIVE_TEXT: u8 = 7;
+pub fn is_base(native: &str) -> bool {
+    NATIVE[2..].contains(&native)
+}
+/// Where that number starts.
+pub const NATIVE_SHIFT: u32 = 8;
+/// The same for the built-in class of errors, counted from 1, that a class of the program extends.
+pub const ERROR_SHIFT: u32 = 16;
+/// Set for what the objects of such a class inherit from.
+pub const NATIVE_ABOVE: u32 = 0x80;
+/// Do its objects have something under `Symbol.toStringTag`?
+pub const fn has_tag(native: u8) -> bool {
+    native != 0 && native != 2 && native != NATIVE_TEXT
+}
 /// The same for a function that has no prototype, like an arrow function or a method.
 pub const KIND_BARE: u32 = 1 << 9;
+/// The same for one whose prototype is made when something asks for it, because there are several such functions.
+pub const KIND_MAKER: u32 = 1 << 10;
+/// For errors whose class has another `name`, or another `message`, for them than the built-in one.
+pub const KIND_NAMED: u32 = 1 << 11;
+pub const KIND_TOLD: u32 = 1 << 12;
 #[repr(C)]
 pub struct ShapeRec {
     pub kind: u32,
@@ -352,9 +501,9 @@ pub struct ShapeRec {
     pub aux: u32,
     /// How many properties it has.
     pub names: u32,
-    /// For a class, the prototype of its instances.
+    /// For a class, the prototype of its instances. For an object of one of `NATIVE`, the private name of what it holds.
     pub made: u32,
-    /// Made by a class that extends `Error`, so a few of its properties aren't listed.
+    /// Made by a class that extends `Error`, so a few of its properties aren't listed. Or by one of `NATIVE`.
     pub error: u32,
     /// For closures, see `sh::CAPS`.
     pub caps: u32,
@@ -372,8 +521,12 @@ pub const FN_PLAIN: u32 = 0;
 pub const FN_ASYNC: u32 = 1;
 pub const FN_GENERATOR: u32 = 2;
 pub const FN_CLASS: u32 = 3;
+/// An async generator function.
+pub const FN_STREAM: u32 = 4;
+/// What `bind` gives.
+pub const FN_BOUND: u32 = 5;
 /// Not a function: the generator behind `matchAll`, which has a name of its own.
-pub const FN_MATCHES: u32 = 4;
+pub const FN_MATCHES: u32 = 6;
 /// The global starts out unreadable, because its declaration hasn't run.
 pub const EARLY: u32 = 8;
 /// The global starts out undefined.
@@ -432,6 +585,9 @@ pub const REGEX_FLAGS: u32 = 12;
 pub const REGEX_LAST: u32 = 16;
 pub const REGEX_PROGRAM: u32 = 24;
 pub const REGEX_SIZE: u32 = 32;
+// Proxies: header, what they stand for, and the object with the functions that are asked first.
+pub const PROXY_TARGET: u32 = 8;
+pub const PROXY_HANDLER: u32 = 12;
 // Promises: header, the last thing that started to wait for it, its state, and its answer or error.
 pub const PROMISE_NEXT: u32 = 8;
 pub const PROMISE_STATE: u32 = 12;
@@ -440,6 +596,14 @@ pub const PROMISE_SIZE: u32 = 24;
 /// Bits of the state. An async function that goes on is told which it was.
 pub const FULFILLED: u32 = 1;
 pub const REJECTED: u32 = 2;
+/// Where an async generator's object says who waits for what it gives next: nobody (0), a promise, a function's object,
+/// or the last of several requests.
+pub const STREAM_QUEUE: u32 = 8;
+/// How an async generator is told to go on: as usual, by throwing what it's sent, or by returning it. These can't be
+/// mistaken for what an async function is told about a promise.
+pub const GO: i32 = 0;
+pub const THROW: i32 = -1;
+pub const RETURN: i32 = -2;
 /// First captured variable of a function object.
 pub const FN_CAPS: u32 = 8;
 
@@ -473,10 +637,11 @@ macro_rules! builtins {
             math_log1p "Math.log1p", math_sinh "Math.sinh", math_tanh "Math.tanh",
             json_stringify "JSON.stringify", json_parse "JSON.parse",
             object_assign "Object.assign", object_keys "Object.keys", object_values "Object.values",
-            object_entries "Object.entries", object_define_property "Object.defineProperty",
+            object_entries "Object.entries", object_define_property "Object.defineProperty", object_define_properties "Object.defineProperties",
+            error_capture_stack_trace "Error.captureStackTrace",
             object_freeze "Object.freeze", object_from_entries "Object.fromEntries", object_is "Object.is",
             array "Array", array_is_array "Array.isArray", array_from "Array.from", array_of_items "Array.of",
-            string "String", string_from_char_code "String.fromCharCode",
+            string "String", string_from_char_code "String.fromCharCode", string_from_code_point "String.fromCodePoint",
             number "Number", boolean "Boolean", parse_int "parseInt", parse_float "parseFloat",
             is_nan "isNaN", is_finite "isFinite", number_is_integer "Number.isInteger",
             number_is_nan "Number.isNaN", number_is_finite "Number.isFinite",
@@ -487,7 +652,15 @@ macro_rules! builtins {
             int16_array "Int16Array", uint16_array "Uint16Array", int32_array "Int32Array",
             uint32_array "Uint32Array", float32_array "Float32Array", float64_array "Float64Array",
             performance_now "performance.now", date_now "Date.now", console_log "console.log",
-            console_error "console.error", structured_clone "structuredClone",
+            console_info "console.info", console_debug "console.debug", console_warn "console.warn",
+            console_error "console.error", console_dir "console.dir", console_time "console.time",
+            console_time_end "console.timeEnd", console_time_log "console.timeLog", console_trace "console.trace",
+            console_assert "console.assert", console_clear "console.clear", console_count "console.count",
+            console_count_reset "console.countReset", console_group "console.group", console_group_end "console.groupEnd",
+            console_table "console.table", console_dirxml "console.dirxml", console_group_collapsed "console.groupCollapsed",
+            console_class "console.Console", console_profile "console.profile", console_profile_end "console.profileEnd",
+            console_time_stamp "console.timeStamp", console_context "console.context", console_create_task "console.createTask",
+            structured_clone "structuredClone",
             array_push "Array#push", array_pop "Array#pop", array_shift "Array#shift", array_unshift "Array#unshift",
             array_slice "Array#slice", array_splice "Array#splice", array_concat "Array#concat",
             array_join "Array#join", array_reverse "Array#reverse", array_index_of "Array#indexOf",
@@ -509,7 +682,10 @@ macro_rules! builtins {
             string_trim_end "String#trimEnd", string_pad_start "String#padStart", string_pad_end "String#padEnd",
             string_to_upper "String#toUpperCase", string_to_lower "String#toLowerCase",
             string_replace "String#replace", string_replace_all "String#replaceAll", string_concat "String#concat",
-            string_locale_compare "String#localeCompare",
+            string_locale_compare "String#localeCompare", string_normalize "String#normalize",
+            weak_map "WeakMap", weak_set "WeakSet", weak_map_prototype "WeakMap.prototype", weak_set_prototype "WeakSet.prototype",
+            weak_map_get "WeakMap#get", weak_map_set "WeakMap#set", weak_map_has "WeakMap#has", weak_map_delete "WeakMap#delete",
+            weak_set_add "WeakSet#add", weak_set_has "WeakSet#has", weak_set_delete "WeakSet#delete",
             map_get "Map#get", map_set "Map#set", map_has "Map#has", map_delete "Map#delete", map_clear "Map#clear",
             map_keys "Map#keys", map_values "Map#values", map_entries "Map#entries", map_for_each "Map#forEach",
             set_has "Set#has", set_add "Set#add", set_delete "Set#delete", set_clear "Set#clear",
@@ -517,15 +693,22 @@ macro_rules! builtins {
             number_to_string "Number#toString", number_to_fixed "Number#toFixed",
             number_to_precision "Number#toPrecision", number_to_exponential "Number#toExponential",
             number_value_of "Number#valueOf", string_value_of "String#valueOf", object_value_of "Object#valueOf",
-            object_to_string "Object#toString", object_has_own "Object#hasOwnProperty", object_has_own_of "Object.hasOwn",
-            function_call "Function#call", function_apply "Function#apply", iterator_next "Iterator#next",
+            object_to_string "Object#toString", array_to_string "Array#toString", error_to_string "Error#toString",
+            function_to_string "Function#toString", regex_to_string "RegExp#toString", string_to_string "String#toString",
+            boolean_to_string "Boolean#toString", boolean_value_of "Boolean#valueOf", object_has_own "Object#hasOwnProperty", object_has_own_of "Object.hasOwn",
+            function_call "Function#call", function_apply "Function#apply", function_bind "Function#bind", iterator_next "Iterator#next",
+            stream_next "AsyncGenerator#next", stream_return "AsyncGenerator#return", stream_throw "AsyncGenerator#throw", stream_itself "%asyncItself",
+            async_iterator "%asyncIterator", async_items "%async", async_over "%asyncOver", async_item "%asyncItem", async_closes "%asyncCloses",
+            async_checked "%asyncChecked", async_walk "%walk", async_stop "%stop",
             iterator_throw "Iterator#throw", iterator_return "Iterator#return",
+            proxy "Proxy", target "%target", handler "%handler", trap "%trap",
             promise "Promise", promise_resolve "Promise.resolve", promise_reject "Promise.reject",
             promise_all "Promise.all", promise_all_settled "Promise.allSettled", promise_race "Promise.race",
             promise_with_resolvers "Promise.withResolvers", promise_then "Promise#then",
             promise_catch "Promise#catch", promise_finally "Promise#finally",
             pending "%pending", fulfill "%fulfill", reject "%reject", settled "%settled", fulfilled "%fulfilled",
-            filled "%filled", like "%like", call "%call", count "%count", entries_map "%entriesMap",
+            adopt "%adopt", lock "%lock", finish "%finish", fail "%fail",
+            filled "%filled", like "%like", call "%call", apply "%apply", count "%count", entries_map "%entriesMap",
             entries_for_each "%entriesForEach", entries_some "%entriesSome", entries_every "%entriesEvery",
             entries_filter "%entriesFilter", entries_find "%entriesFind", entries_flat_map "%entriesFlatMap",
             entries_reduce "%entriesReduce",
@@ -538,10 +721,33 @@ macro_rules! builtins {
             typed_map "Typed#map", typed_filter "Typed#filter", typed_to_sorted "Typed#toSorted",
             typed_to_reversed "Typed#toReversed", typed_with "Typed#with",
             typed_array_from "TypedArray#from", typed_array_of "TypedArray#of",
+            array_buffer "ArrayBuffer", array_buffer_is_view "ArrayBuffer.isView", array_buffer_slice "ArrayBuffer#slice",
+            buffer_of "%buffer", load "%load", store "%store", value "%value",
+            date_parse "%dateParse", date_of "%dateOf", date_with "%dateWith", date_clip "%dateClip", date_local "%dateLocal",
+            date_utc "%dateUTC", date_part "%datePart", date_text "%dateText",
             object_create "Object.create", bare "%bare", object_group_by "Object.groupBy", map_group_by "Map.groupBy",
             iterable "%iterable", iterator "%iterator", own "%own", plain "%plain", itself "%itself", points "%points",
             object_is_frozen "Object.isFrozen", object_is_sealed "Object.isSealed", object_is_extensible "Object.isExtensible", class "%class",
             object "Object", function "Function",
+            symbol "Symbol", symbol_for "Symbol.for", symbol_key_for "Symbol.keyFor", symbol_to_string "Symbol#toString",
+            encode_uri "encodeURI", encode_uri_component "encodeURIComponent", decode_uri "decodeURI",
+            decode_uri_component "decodeURIComponent",
+            symbol_value_of "Symbol#valueOf", object_get_own_property_symbols "Object.getOwnPropertySymbols",
+            object_get_prototype_of "Object.getPrototypeOf", object_is_prototype_of "Object#isPrototypeOf",
+            object_property_is_enumerable "Object#propertyIsEnumerable",
+            // Not functions, except the first: what instances of built-in classes inherit from.
+            function_prototype "Function.prototype", object_prototype "Object.prototype", array_prototype "Array.prototype",
+            string_prototype "String.prototype", number_prototype "Number.prototype", boolean_prototype "Boolean.prototype",
+            symbol_prototype "Symbol.prototype", regex_prototype "RegExp.prototype", map_prototype "Map.prototype",
+            set_prototype "Set.prototype", promise_prototype "Promise.prototype", array_buffer_prototype "ArrayBuffer.prototype",
+            error_prototype "Error.prototype", type_error_prototype "TypeError.prototype",
+            range_error_prototype "RangeError.prototype", reference_error_prototype "ReferenceError.prototype",
+            syntax_error_prototype "SyntaxError.prototype", eval_error_prototype "EvalError.prototype",
+            uri_error_prototype "URIError.prototype", int8_array_prototype "Int8Array.prototype",
+            uint8_array_prototype "Uint8Array.prototype", uint8_clamped_array_prototype "Uint8ClampedArray.prototype",
+            int16_array_prototype "Int16Array.prototype", uint16_array_prototype "Uint16Array.prototype",
+            int32_array_prototype "Int32Array.prototype", uint32_array_prototype "Uint32Array.prototype",
+            float32_array_prototype "Float32Array.prototype", float64_array_prototype "Float64Array.prototype",
         }
     };
 }
@@ -559,6 +765,9 @@ macro_rules! runtime {
             throw_nullish(Loose, Loose, I32) -> None "gtwx",
             throw_destructure(Loose, Loose, Ref) -> None "gtwx",
             throw_not_function(Loose, Ref) -> None "gtwx",
+            throw_not_constructor(Loose, Ref) -> None "gtwx",
+            throw_not_parent(Loose) -> None "gtwx",
+            throw_receiver(Loose, Ref) -> None "gtwx",
             throw_not_callable(Loose, I32) -> None "gtwx",
             need_function(Loose, I32) -> None "gt",
             throw_undeclared(Ref) -> None "gtwx",
@@ -569,12 +778,18 @@ macro_rules! runtime {
             throw_no_throw() -> None "gtwx",
             check_type(Loose, I32, F64, F64, I32, I32, I32) -> None "g",
             no_gaps() -> None "x",
+            // The program got to something that isn't supported yet.
+            stop(Ref) -> None "x",
             arr_changed() -> None "x",
             arr_guard_at(Loose, Loose) -> None "gt",
             arr_guard(I32, Loose, I32, I32) -> None "gtw",
             arr_put(Ref, Loose, Loose) -> None "gw",
             to_number(Loose) -> F64 "gtw",
             to_str(Loose) -> Ref "gtw",
+            // An object as a property's name.
+            to_key(Loose) -> Ref "gtw",
+            // The name with the same text as this string, of which there's just one.
+            name(Ref) -> Ref "g",
             plus_str(Loose) -> Ref "gtw",
             num_to_str(F64) -> Ref "gp",
             int_to_str(I32) -> Ref "gp",
@@ -593,6 +808,10 @@ macro_rules! runtime {
             str_find(Ref, Ref, I32) -> I32 "p",
             str_has(Ref, Ref, I32) -> Bool "gp",
             instance_of(Loose, Loose) -> Bool "gt",
+            // What the new objects of a plain function inherit from, or `undefined` if that's what every object does, and
+            // the same for `Object.create`, or `null`.
+            above(Ref) -> Ref "g",
+            inherit(Loose) -> Ref "gt",
             has(Loose, Loose) -> Bool "gt",
             concat(Ref, Ref) -> Ref "gtp",
             join(I32) -> Ref "gt",
@@ -626,6 +845,10 @@ macro_rules! runtime {
             str_points(Ref) -> Ref "g",
             str_point(Ref, I32) -> Ref "g",
             get_prop(Loose, Ref) -> Loose "gtw",
+            // The same for a place in the program that remembers where it was, and for one of a few names.
+            get_here(Loose, Ref, Ref) -> Loose "gtw",
+            elem_here(Loose, Loose, Ref) -> Loose "gtw",
+            any_here(Loose, Loose, Ref) -> Loose "gtw",
             set_prop(Loose, Ref, Loose) -> None "gtw",
             def_prop(Loose, Ref, Loose) -> None "gtw",
             // One of these, for a place in the program that remembers which shapes became which others when the property was added.
@@ -638,6 +861,10 @@ macro_rules! runtime {
             get_elem(Loose, Loose) -> Loose "gtw",
             get_any(Loose, Loose) -> Loose "gtw",
             set_elem(Loose, Loose, Loose) -> None "gtw",
+            // Stops the program if something from a JSON text can't be under this name in an object, or in another
+            // parsed one, and otherwise gives what to write.
+            adopt(Loose, Loose, Loose) -> Loose "gw",
+            stay(Loose, Loose, I32) -> None "gw",
             def_elem(Loose, Loose, Loose) -> None "gtw",
             delete(Loose, Loose) -> Bool "gtw",
             // What `for (k in v)` visits, and `Object.keys`, `values` or `entries` by number, with the array's storage.
@@ -680,7 +907,21 @@ macro_rules! runtime {
             // The same between arrays of one kind where it fits.
             typed_move(Ref, Ref, I32) -> None "w",
             typed_new(I32, I32) -> Ref "gt",
-            typed_from(I32, Loose) -> Ref "gtw",
+            // From a length, a list or a buffer. The last two only matter for a buffer.
+            typed_from(I32, Loose, Loose, Loose) -> Ref "gtw",
+            typed_buffer(Ref) -> Ref "g",
+            typed_offset(Ref) -> I32 "p",
+            // Anything but an object, made from one the way `+` does, or the way `-` does.
+            value(Loose, I32) -> Loose "gtw",
+            date_parse(Ref) -> F64 "p",
+            // The seven parts of a time.
+            date_of(F64, F64, F64, F64, F64, F64, F64) -> F64 "p",
+            // How many parts from which one on get what values.
+            date_with(F64, I32, I32, F64, F64, F64, F64) -> F64 "p",
+            date_local(F64) -> F64 "p",
+            date_utc(F64) -> F64 "p",
+            date_part(F64, I32) -> F64 "p",
+            date_text(F64, I32) -> Ref "g",
             map_new(I32) -> Ref "g",
             map_key(Loose) -> Loose "gp",
             // A table, its mask, and a key with its hash. The back end has code of its own for these two.
@@ -707,6 +948,17 @@ macro_rules! runtime {
             park(Ref, Loose) -> None "g",
             is_ready(Loose) -> Bool "",
             settled(Loose) -> Loose "",
+            // Can a value be gone over with `for await`? The second argument is what the program calls it.
+            async_check(Loose, Ref) -> None "gt",
+            // Puts a function's object or a promise in the queue of an async generator, with what it's sent and how to go
+            // on. If nobody is there yet, the generator runs.
+            stream_ask(Ref, Ref, Loose, I32) -> None "gtw",
+            // The first of them, which is taken out, and what it sent and wants.
+            stream_take(Ref) -> Ref "g",
+            stream_first(Ref) -> Loose "",
+            stream_mode(Ref) -> I32 "",
+            // Runs a function's object with a value or an error.
+            wake(Ref, Loose, I32) -> None "g",
             regex_new(Ref, Ref) -> Ref "gt",
             regex_test(Ref, Ref) -> Bool "gt",
             regex_spots(Ref, Ref, I32) -> Bool "gt",
@@ -714,6 +966,8 @@ macro_rules! runtime {
             regex_put(Ref, Ref, Ref, I32) -> Ref "gt",
             // The first place from a position on with a character of a set, or -1. The text has one byte for each.
             regex_scan(Ref, Ref, I32) -> I32 "p",
+            regex_scan2(Ref, Ref, I32) -> I32 "p",
+            regex_far(Ref, I32) -> Bool "p",
             new_error(I32, Loose) -> Ref "gtw",
             error_init(Ref, I32, Loose) -> None "gtw",
             builtin(I32, Loose, I32, I32) -> Loose "gtw",
@@ -726,11 +980,15 @@ macro_rules! runtime {
     };
 }
 
+/// Is this the name of a built-in class, rather than of another built-in function?
+pub fn is_class(name: &str) -> bool {
+    name.as_bytes()[0].is_ascii_uppercase() && !name.contains(['#', '.'])
+}
 /// How many arguments a built-in function says it expects.
 pub fn expects(name: &str) -> i32 {
     const LISTS: [(i32, &str); 3] = [
-        (0, "Array.of Typed#toReversed TypedArray#of Math.random Map Set performance.now Date.now console.log console.error Array#pop Array#shift Array#reverse Array#flat Array#toReversed Array#keys Array#entries Array#values String#trim String#trimStart String#trimEnd String#toUpperCase String#toLowerCase Map#clear Map#keys Map#values Map#entries Set#clear Set#values Set#entries Object#toString Number#valueOf String#valueOf Object#valueOf Iterator#next Promise.withResolvers"),
-        (2, "Array#copyWithin Typed#with Math.min Math.max Math.imul Math.atan2 Math.pow Math.hypot JSON.parse Object.assign Object.is parseInt structuredClone Array#slice Array#splice Array#toSpliced Array#with String#slice String#substring String#substr String#split String#replace String#replaceAll Map#set Object.hasOwn Function#apply Promise#then setTimeout setInterval RegExp Typed#subarray Typed#slice"),
+        (0, "Function.prototype Array.of Typed#toReversed TypedArray#of Math.random Map Set WeakMap WeakSet performance.now Date.now console.log console.info console.debug console.warn console.error console.dir console.time console.timeEnd console.timeLog console.trace console.assert console.clear console.count console.countReset console.group console.groupEnd console.table console.dirxml console.groupCollapsed console.profile console.profileEnd console.timeStamp console.createTask Array#pop Array#shift Array#reverse Array#flat Array#toReversed Array#keys Array#entries Array#values String#trim String#trimStart String#trimEnd String#toUpperCase String#toLowerCase Map#clear Map#keys Map#values Map#entries Set#clear Set#values Set#entries Object#toString Array#toString Error#toString Function#toString RegExp#toString String#toString Boolean#toString Number#valueOf String#valueOf Boolean#valueOf Object#valueOf Iterator#next Promise.withResolvers Symbol Symbol#toString Symbol#valueOf"),
+        (2, "Proxy Array#copyWithin Typed#with Math.min Math.max Math.imul Math.atan2 Math.pow Math.hypot JSON.parse Object.assign Object.is parseInt structuredClone Object.defineProperties Error.captureStackTrace Array#slice Array#splice Array#toSpliced Array#with String#slice String#substring String#substr String#split String#replace String#replaceAll Map#set WeakMap#set Object.hasOwn Function#apply Promise#then setTimeout setInterval RegExp Typed#subarray Typed#slice ArrayBuffer#slice"),
         (3, "JSON.stringify Object.defineProperty Int8Array Uint8Array Uint8ClampedArray Int16Array Uint16Array Int32Array Uint32Array Float32Array Float64Array"),
     ];
     LISTS.iter().find(|l| l.1.split(' ').any(|n| n == name)).map_or(1, |l| l.0)

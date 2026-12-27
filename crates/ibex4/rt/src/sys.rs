@@ -84,9 +84,18 @@ pub fn unsupported(what: &str) -> ! {
     print(2, b" isn't supported yet\n");
     unsafe { abort() }
 }
-pub fn die(why: &str) -> ! {
+#[cfg(debug_assertions)]
+pub fn die_about(why: &str, what: &str) -> ! {
     print(2, b"ibex4: ");
     print(2, why.as_bytes());
+    die(what)
+}
+pub fn die(why: &str) -> ! {
+    stop(why.as_bytes())
+}
+pub fn stop(why: &[u8]) -> ! {
+    print(2, b"ibex4: ");
+    print(2, why);
     print(2, b"\n");
     unsafe { abort() }
 }

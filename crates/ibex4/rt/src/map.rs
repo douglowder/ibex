@@ -111,7 +111,10 @@ pub fn find(vm: Vm, t: R, k: V) -> Option<u32> {
 /// The same for any string, comparing contents. Entries of a `Map` or `Set` remember the hash of their key.
 #[inline]
 pub fn find_text(vm: Vm, t: R, k: R) -> Option<u32> {
-    let h = text::hash(vm, k);
+    find_hashed(vm, t, k, text::hash(vm, k))
+}
+#[inline]
+fn find_hashed(vm: Vm, t: R, k: R, h: u32) -> Option<u32> {
     let mut i = vm.w(bucket(vm, t, h));
     while i != 0 {
         let e = t + i;
@@ -143,6 +146,13 @@ fn append(vm: Vm, t: R, k: V, h: u32) -> u32 {
     vm.set_w(t + TABLE_LIVE, vm.w(t + TABLE_LIVE) + 1);
     e
 }
+/// Make the same two-entry table as growing the shared empty table. The caller stores the value and applies the barrier.
+#[inline]
+pub fn first_entry(vm: Vm, k: V, h: u32) -> (R, R) {
+    let t = new_table(vm, 2);
+    (t, append(vm, t, k, h))
+}
+
 /// Adds a key that isn't there. Returns the table, which may be a new one, and the entry.
 pub fn insert(vm: Vm, t: R, k: V) -> (R, u32) {
     insert_as(vm, t, k, hash(vm, k), false)
@@ -156,6 +166,8 @@ pub fn insert_as(vm: Vm, mut t: R, k: V, h: u32, hashed: bool) -> (R, u32) {
         let cap = (mask + 1) / 2;
         let more = if cap < 8 { cap * 4 } else { cap * 2 };
         let new = new_table(vm, if vm.w(t + TABLE_LIVE) * 4 > cap * 3 { more } else { cap.max(2) });
+        // Those that don't keep their keys alive have a shape of their own.
+        vm.set_w(new, vm.shape(t));
         let (start, mask) = (first(vm, new), vm.w(new + TABLE_MASK));
         let mut i = start;
         each(vm, t, |e| {
@@ -227,6 +239,18 @@ pub fn for_some(vm: Vm, set: bool, n: u32) -> R {
     vm.set_w(m + MAP_TABLE, t);
     m
 }
+/// A `WeakMap` or a `WeakSet`. Nobody can ask how many entries it has, so what it says about that isn't kept right.
+pub fn new_weak(vm: Vm, set: bool) -> R {
+    let t = new_table(vm, 8);
+    vm.set_w(t, shape::WEAK);
+    let m = gc::object(vm, if set { shape::WEAK_SET } else { shape::WEAK_MAP }, 16);
+    vm.set_w(m + MAP_TABLE, t);
+    m
+}
+/// Can one of those have this as a key? Anyone can get the symbols that are shared at any time.
+pub fn holds_weakly(vm: Vm, k: V) -> bool {
+    is_ref(k) && if crate::symbol::is(vm, k as R) { vm.w(k as R + abi::SYM_SHARED) == 0 } else { crate::object::is_object(vm, k as R) }
+}
 /// Another `Map` or `Set` with the same entries.
 pub fn twin(vm: Vm, m: R) -> R {
     let t = copy(vm, vm.w(m + MAP_TABLE));
@@ -259,6 +283,31 @@ pub fn set(vm: Vm, m: R, k: V, v: V) {
 /// Adds the elements of an array to a `Set`.
 pub fn add_all(vm: Vm, m: R, a: R) {
     let ints = vm.shape(a) == shape::ARR_I32;
+    // See LLP 0038.028 §2 — at most one insertion per input, with no table growth.
+    let (n, t) = (vm.w(a + abi::ARR_LEN), vm.w(m + MAP_TABLE));
+    if vm.w(t + TABLE_END) == first(vm, t) && n <= (vm.w(t + TABLE_MASK) + 1) / 2 {
+        for i in 0..n {
+            let k = if ints { abi::int(vm.get(vm.w(a + abi::ARR_STORE) + 4 * i)) } else { normal(vm, array::at(vm, a, i)) };
+            let h = if !ints && is_text(vm, k) {
+                let h = text::hash(vm, k as R);
+                if find_hashed(vm, t, k as R, h).is_some() { continue; }
+                h
+            } else {
+                let h = abi::hash_key(k);
+                let mut at = vm.w(bucket(vm, t, h));
+                while at != 0 && vm.d(t + at) != k {
+                    at = vm.w(t + at + ENTRY_NEXT);
+                }
+                if at != 0 { continue; }
+                h
+            };
+            let e = append(vm, t, k, h);
+            vm.set_d(e + VALUE, UNDEF);
+            vm.barrier(t);
+        }
+        vm.set_w(m + MAP_SIZE, vm.w(t + TABLE_LIVE));
+        return;
+    }
     for i in 0..vm.w(a + abi::ARR_LEN) {
         let k = if ints { abi::int(vm.get(vm.w(a + abi::ARR_STORE) + 4 * i)) } else { normal(vm, crate::array::at(vm, a, i)) };
         if !ints && is_text(vm, k) {
@@ -367,6 +416,9 @@ pub fn fork(vm: Vm, it: R) -> R {
 }
 /// What an iterator says it is.
 pub fn tag(vm: Vm, it: R) -> &'static str {
+    if vm.kind(it) == Kind::Stream {
+        return "AsyncGenerator";
+    }
     match over_table(vm, it) {
         Some((set, _)) => if set { "Set Iterator" } else { "Map Iterator" },
         None if vm.kind(it) == Kind::Iter => "Array Iterator",

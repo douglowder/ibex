@@ -3,7 +3,6 @@
 use super::objects::Key;
 use super::arrays::Elems;
 use super::*;
-use crate::builtins::Bi;
 use crate::infer::Answer;
 
 /// A step of an array pipeline: `map`, or else `filter`, and its callback.
@@ -63,7 +62,7 @@ impl<'a> Low<'a> {
                     continue;
                 }
                 let quiet = insts[from + 1..at].iter().all(|&x| {
-                    matches!(self.src.op(x), Op::Closure(_) | Op::GetProp(_) | Op::Undef | Op::Num(_) | Op::Str(_) | Op::Null | Op::Bool(_) | Op::Refine(_) | Op::GetGlobal(_)) || self.fused[x as usize]
+                    matches!(self.src.op(x), Op::Closure(_) | Op::GetProp(_) | Op::Undef | Op::Num(_) | Op::Str(_) | Op::Sym(_) | Op::Null | Op::Bool(_) | Op::Refine(_) | Op::GetGlobal(_)) || self.fused[x as usize]
                 });
                 if quiet {
                     self.fused[base as usize] = true;
@@ -234,7 +233,7 @@ impl<'a> Low<'a> {
             return true;
         }
         // The array the call makes.
-        let made = self.a.site(self.f, v, 0);
+        let made = self.site(v, 0);
         let library = self.a.library_for(self.f, v, Bi::find(&format!("Array#{m}")).unwrap());
         // What a callback has as its `this`.
         let own = a.get(1).map_or(Arg::Undef, |&x| Arg::Src(x));
@@ -270,7 +269,7 @@ impl<'a> Low<'a> {
                         s.st(Mt::W, p, abi::ARR_LEN, Alias::ArrLen(e.class()), i);
                         x
                     },
-                    |s| s.known(Known::Odd(abi::UNDEF), if quiet { Rep::Ref } else { rep }),
+                    |s| s.missing(if quiet { Rep::Ref } else { rep }),
                 );
                 self.set(v, x);
             }
@@ -375,7 +374,7 @@ impl<'a> Low<'a> {
                 let zero = match rep {
                     Rep::F64 => self.f(0.0),
                     Rep::I32 | Rep::I64 | Rep::Bool => self.k(0, rep),
-                    r => self.known(Known::Odd(abi::UNDEF), r),
+                    r => self.missing(r),
                 };
                 let no = self.k(0, Rep::Bool);
                 let x = self.each(this, Gaps::Skip, &[zero, no], &mut |s, x, i, acc| {
@@ -404,7 +403,12 @@ impl<'a> Low<'a> {
                 let t = self.returns(a[0]);
                 let stop_on = m != "every";
                 let gaps = if m.starts_with("find") { Gaps::Undefined } else { Gaps::Skip };
-                let rep = if m == "findIndex" { Rep::I32 } else { rep };
+                // The call can also give something else, if what it's called on isn't always an array.
+                let rep = match m {
+                    "find" => rep,
+                    "findIndex" => Rep::I32,
+                    _ => Rep::Bool,
+                };
                 // Its answer may be known: then all ways out have that.
                 let one = constant(self.a, self.ty(v));
                 // Whatever ends the search leaves with its answer.
@@ -434,7 +438,7 @@ impl<'a> Low<'a> {
                 });
                 let y = match (one, m) {
                     (Some(k), _) => self.known(k, rep),
-                    (_, "find") => self.known(Known::Odd(abi::UNDEF), rep),
+                    (_, "find") => self.missing(rep),
                     (_, "findIndex") => self.i(-1),
                     (_, m) => self.k((m == "every") as i64, Rep::Bool),
                 };
@@ -522,14 +526,18 @@ impl<'a> Low<'a> {
         self.rt(if never && !self.ty(f).may(UNDEF) || never && what & abi::NEED_MAYBE as i64 == 0 { Rt::throw_not_callable } else { Rt::need_function }, &[x, what_]);
     }
     pub(super) fn call_builtin(&mut self, v: V, b: Bi, this: V, a: &[V]) {
+        if self.takes_proxy(v, b, this, a) || self.proxy_part(v, b, a) {
+            return;
+        }
         let t = self.ty(v);
         let rep = rep_of(t);
         let name = b.name();
         let quiet = constant(self.a, t).is_some();
         let given: Vec<Ty> = a.iter().map(|&x| self.ty(x).clone()).collect();
         match self.a.answer(b, self.ty(this), &given) {
-            Some(Answer::List(list)) => {
-                let o = self.a.site(self.f, v, 0).unwrap();
+            // Here more can be known of the text than the analysis did, which then hasn't made the pieces.
+            Some(Answer::List(list)) if !self.a.in_cases(self.f, v) && list.iter().all(|t| self.a.p.atoms.find(std::str::from_utf8(t).unwrap()).is_some()) => {
+                let o = self.site(v, 0).unwrap();
                 let slot = self.l.elem(o);
                 let text = |t: &Vec<u8>| Known::Str(self.a.p.atoms.find(std::str::from_utf8(t).unwrap()).unwrap());
                 let items: Vec<V> = list.iter().map(text).collect::<Vec<_>>().into_iter().map(|t| self.known(t, slot.rep())).collect();
@@ -542,6 +550,7 @@ impl<'a> Low<'a> {
         if name == "RegExp#exec" && self.matched(v, this, a.first().copied().unwrap_or(this)) || name == "String#match" && self.matched(v, a.first().copied().unwrap_or(this), this) {
             return;
         }
+        self.need_receiver(b, Arg::Src(this));
         if let Some((i, what)) = takes_function(name) {
             self.need_function(a.get(i).copied(), what);
             if self.dead {
@@ -554,6 +563,9 @@ impl<'a> Low<'a> {
             if self.array_method(v, m, this, a) {
                 return;
             }
+        }
+        if !quiet && self.unsure(v, b, this, a) {
+            return;
         }
         let num = |s: &Self, i: usize| a.get(i).is_some_and(|&x| s.ty(x).only(NUM));
         let small = |s: &Self, i: usize| num(s, i) && s.ty(a[i]).num.fits_i32();
@@ -715,9 +727,13 @@ impl<'a> Low<'a> {
                 }
                 shapes.sort();
                 shapes.dedup();
-                let mut ok = self.cmpk(Cc::Eq, s, shapes[0] as i64);
-                for &n in &shapes[1..] {
-                    let y = self.cmpk(Cc::Eq, s, n as i64);
+                let mut all: Vec<V> = shapes.iter().map(|&n| self.cmpk(Cc::Eq, s, n as i64)).collect();
+                if t.objs.list().iter().any(|&o| self.a.is_array_prototype(o)) {
+                    let one = self.im.builtin(Bi::prototype("Array").unwrap());
+                    all.push(self.cmpk(Cc::Eq, r, one as i64));
+                }
+                let mut ok = all[0];
+                for &y in &all[1..] {
                     ok = self.e(Op::A(Alu::Or), &[ok, y], Rep::Bool);
                 }
                 if self.out.rep(x).untyped() {
@@ -737,25 +753,16 @@ impl<'a> Low<'a> {
                 let x = self.raw(this);
                 self.new_iter(v, x, match name.split('#').nth(1).unwrap() { "values" => 0, "keys" => 1, _ => 2 })
             }
+            "Object.create" if self.site(v, 1).is_some() => self.create(v, Arg::Src(a[0])).unwrap(),
             "Iterator#next" | "Iterator#throw" | "Iterator#return" => {
                 let mode = ["next", "throw", "return"].iter().position(|m| name.ends_with(m)).unwrap();
-                let done = self.advance(this, a.first().map_or(Arg::Undef, |&x| Arg::Src(x)), mode as i64);
-                if self.dead {
+                self.stepped(self.site(v, 0).unwrap(), this, a.first().map_or(Arg::Undef, |&x| Arg::Src(x)), mode as i64)
+            }
+            "Function#call" if a.len() == 2 && !self.ty(a[1]).may(OBJ) && constant(self.a, self.ty(this)) == Bi::find("Object#hasOwnProperty").map(Known::Builtin) => {
+                if quiet {
                     return;
                 }
-                let names: Vec<Atom> = ["value", "done"].iter().map(|n| self.a.p.atoms.find(n).unwrap()).collect();
-                let o = self.a.site(self.f, v, 0).unwrap();
-                let of = |i: usize| &self.a.obj(o).props[&names[i]].cell.ty;
-                let (rep, may) = (rep_of(of(0)), of(1).clone());
-                let x = match (may.may(FALSE), may.may(TRUE)) {
-                    (true, false) => self.last(this, false, rep),
-                    (false, _) => self.last(this, true, rep),
-                    _ => {
-                        let more = self.e(Op::Not, &[done], Rep::Bool);
-                        self.either(more, rep, |s| s.last(this, false, rep), |s| s.last(this, true, rep))
-                    }
-                };
-                return self.literal(v, &names, &[Arg::New(x), Arg::New(done)]);
+                self.has_own(a[0], a[1])
             }
             "Function#call" if !a.is_empty() => {
                 let args: Vec<Arg> = a[1..].iter().map(|&x| Arg::Src(x)).collect();
@@ -765,13 +772,38 @@ impl<'a> Low<'a> {
             "Function#apply" if a.len() > 1 && self.a.only_arrays(self.ty(a[1])) => {
                 self.call_with_items(this, Arg::Src(a[0]), &[], a[1], if quiet { Rep::None } else { rep }, None)
             }
+            "%value" if self.ty(a[0]) == t => self.get(a[0], rep),
+            "%value" => {
+                let x = self.raw(a[0]);
+                let number = a.get(1).is_some_and(|&n| self.ty(n).truth() == Some(true));
+                let number = self.k(number as i64, Rep::I32);
+                self.rt(Rt::value, &[x, number])
+            }
+            _ if name.starts_with("%date") => self.date(name, a),
+            "%load" => return self.load_bytes(v, a),
+            "%store" => return self.store_bytes(a),
+            "%buffer" => {
+                if self.ty(a[0]) == t {
+                    let x = self.get(a[0], rep);
+                    return self.set(v, x);
+                }
+                if quiet {
+                    return;
+                }
+                let x = self.raw(a[0]);
+                let (_, s, _) = self.any_shape(x);
+                let is = self.cmpk(Cc::Eq, s, shape::BUFFER as i64);
+                let (r, none) = (self.conv(x, Rep::Ref), self.k(abi::UNDEF as i64, Rep::Ref));
+                let r = self.sel(is, r, none);
+                self.conv(r, rep)
+            }
             "%count" => {
                 let x = self.raw(a[0]);
                 self.rt(Rt::count, &[x])
             }
-            "Object.keys" | "Object.values" | "Object.entries" if a.len() == 1 && self.a.site(self.f, v, 0).is_some() => {
+            "Object.keys" | "Object.values" | "Object.entries" if a.len() == 1 && self.site(v, 0).is_some() => {
                 let what = ["Object.keys", "Object.values", "Object.entries"].iter().position(|n| *n == name).unwrap() as i64;
-                let made = self.l.elem(self.a.site(self.f, v, 0).unwrap()).array() as i64 | self.pairs(v) << 8;
+                let made = self.l.elem(self.site(v, 0).unwrap()).array() as i64 | self.pairs(v) << 8;
                 let (x, what, made) = (self.raw(a[0]), self.i(what), self.i(made));
                 self.rt(Rt::list, &[x, what, made])
             }
@@ -789,7 +821,7 @@ impl<'a> Low<'a> {
                 return self.get_prop(v, a[0], self.a.p.iterator.unwrap());
             }
             "Array.of" => {
-                let o = self.a.site(self.f, v, 0).unwrap();
+                let o = self.site(v, 0).unwrap();
                 let slot = self.l.elem(o);
                 let items: Vec<V> = a.iter().map(|&x| self.get(x, slot.rep())).collect();
                 self.new_array(self.l.class(o), slot, &items)
@@ -802,6 +834,7 @@ impl<'a> Low<'a> {
                 let s = self.shape_of(p);
                 self.rt(Rt::typed_new, &[s, n])
             }
+            "%apply" => self.call_with_items(a[0], Arg::Src(a[1]), &[], a[2], if quiet { Rep::None } else { rep }, None),
             "%call" => {
                 let args: Vec<Arg> = a[2..].iter().map(|&x| Arg::Src(x)).collect();
                 self.call_value(a[0], Arg::Src(a[1]), &args, if quiet { Rep::None } else { rep })
@@ -831,7 +864,7 @@ impl<'a> Low<'a> {
                 };
                 NONE
             }
-            "Promise.resolve" if !a.is_empty() => self.promise_of(a[0]),
+            "Promise.resolve" if !a.is_empty() && self.a.library_at(self.f, v, "$adopt").is_none() => self.promise_of(a[0]),
             "%pending" => self.new_promise(None),
             "%settled" => self.settled(a[0]),
             "%fulfilled" => self.fulfilled(a[0]),
@@ -839,7 +872,7 @@ impl<'a> Low<'a> {
             _ if crate::infer::error_kind(b).is_some() => return self.new_builtin(v, b, a),
             _ => {
                 let (args, made) = (a.iter().map(|&x| Arg::Src(x)).collect::<Vec<_>>(), self.made(v));
-                match self.in_library(v, b, Arg::Src(this), &args) {
+                match self.stream_builtin(v, name, a).or_else(|| self.in_library(v, b, Arg::Src(this), &args)) {
                     Some(x) => x,
                     None => self.builtin_call(b, Arg::Src(this), &args, made),
                 }
@@ -860,7 +893,7 @@ impl<'a> Low<'a> {
     }
     /// Shapes for the arrays a built-in makes: the result, and pairs inside it.
     pub(super) fn made(&self, v: V) -> u32 {
-        let of = |k: u8| self.a.site(self.f, v, k).filter(|&o| self.a.obj(o).kind == OKind::Array).map_or(0, |o| self.l.elem(o).array());
+        let of = |k: u8| self.site(v, k).filter(|&o| self.a.obj(o).kind == OKind::Array).map_or(0, |o| self.l.elem(o).array());
         of(0) | of(9) << 8
     }
     pub(super) fn new_builtin(&mut self, v: V, b: Bi, a: &[V]) {
@@ -906,8 +939,10 @@ impl<'a> Low<'a> {
                             self.rt(Rt::typed_new, &[s, n])
                         }
                         Some(&n) => {
-                            let n = self.raw(n);
-                            self.rt(Rt::typed_from, &[s, n])
+                            let u = self.k(abi::UNDEF as i64, Rep::Ref);
+                            let [x, y, z] = [0, 1, 2].map(|i| a.get(i).map_or(u, |&x| self.raw(x)));
+                            debug_assert_eq!(a[0], n);
+                            self.rt(Rt::typed_from, &[s, x, y, z])
                         }
                     }
                 }

@@ -24,11 +24,27 @@ pub(super) fn fixed(name: &[u8]) -> bool {
 impl Program {
     /// Reads a pattern. The error tells what's wrong with it.
     pub fn pattern(&mut self, source: Atom, flags: Atom) -> Result<Pattern, Problem> {
-        let units = |a: Atom| -> Vec<u16> { self.atoms.get(a).encode_utf16().collect() };
+        let units = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
         let bad = || Problem::Wrong("Invalid regular expression flags".into());
-        let re = Regex::new(&units(source), Flags::new(&units(flags)).ok_or_else(bad)?)?;
+        let flags = Flags::new(&units(&self.atoms.get(flags))).ok_or_else(bad)?;
+        let text = self.atoms.get(source).to_string();
+        let mut re = Regex::new(&units(&text), flags);
+        if let (Err(Problem::Missing(_)), Some((short, long))) = (&re, crate::unicode::spell(&text, flags)) {
+            Regex::new(&units(&short), flags)?;
+            re = Regex::new(&units(&long), flags);
+            let long = self.atoms.str(&long);
+            self.spelled.insert((source, flags.bits()), long);
+        }
+        let re = re?;
         let names = re.names.iter().map(|(n, g)| (self.atoms.str(&String::from_utf16_lossy(n)), g.clone())).collect();
         Ok(Pattern { source, flags: re.flags, sure: re.sure, width: re.width, names })
+    }
+}
+
+impl Program {
+    /// The pattern without names of properties.
+    pub fn spelled(&self, source: Atom, flags: Flags) -> Atom {
+        self.spelled.get(&(source, flags.bits())).copied().unwrap_or(source)
     }
 }
 
@@ -153,26 +169,7 @@ impl Infer {
                 }
             }
         }
-        // The runtime makes the object with the named groups.
-        let mut g = Ty::kinds(if all.iter().any(|p| p.as_ref().is_none_or(|p| p.names.is_empty())) { UNDEF } else { 0 });
-        if all.iter().any(|p| p.as_ref().is_none_or(|p| !p.names.is_empty())) {
-            let x = self.at(r.0, r.1, 10, OKind::Json);
-            self.objs[x as usize].rootless = true;
-            if let [Some(p)] = &all[..] {
-                for (n, which) in &p.names {
-                    self.born(x, *n);
-                    let sure = which.iter().any(|&i| p.sure[i]);
-                    self.put(x, *n, &if sure { Ty::string() } else { some.clone() });
-                }
-            } else {
-                self.elem_write(x, &some);
-                for n in self.obj(x).props.iter().filter(|p| p.1.exists).map(|p| *p.0).collect::<Vec<_>>() {
-                    self.put(x, n, &some);
-                    self.lose(x, n);
-                }
-            }
-            g = g.join(&Ty::obj(x));
-        }
+        let g = self.groups(&all, &Ty::string(), 10, r);
         for (n, t) in [("index", Ty::num(Num::ints(0.0, ibex4_abi::MAX_LEN as f64))), ("input", Ty::string()), ("groups", g)] {
             let n = self.atom(n);
             self.born(o, n);
@@ -185,10 +182,36 @@ impl Infer {
                 self.resize(x);
                 self.elem_write(x, &t.join(&Ty::number()));
             }
+            let (names, g) = (self.atom("groups"), self.groups(&all, &Ty::obj(pair), 13, r));
+            self.born(list, names);
+            self.put(list, names, &g);
             let names = self.atom("indices");
             self.put(o, names, &Ty::obj(list));
         }
         Ty::obj(o).join(&Ty::kinds(NULL))
+    }
+    /// The object with the groups that have names, which the runtime makes, or undefined. Each is `one` if it took part.
+    fn groups(&mut self, all: &[Option<Pattern>], one: &Ty, nth: u8, r: Reader) -> Ty {
+        let none = Ty::kinds(if all.iter().any(|p| p.as_ref().is_none_or(|p| p.names.is_empty())) { UNDEF } else { 0 });
+        if all.iter().all(|p| p.as_ref().is_some_and(|p| p.names.is_empty())) {
+            return none;
+        }
+        let (x, some) = (self.at(r.0, r.1, nth, OKind::Json), one.join(&Ty::kinds(UNDEF)));
+        self.objs[x as usize].rootless = true;
+        if let [Some(p)] = all {
+            for (n, which) in &p.names {
+                self.born(x, *n);
+                let sure = which.iter().any(|&i| p.sure[i]);
+                self.put(x, *n, if sure { one } else { &some });
+            }
+        } else {
+            self.elem_write(x, &some);
+            for n in self.obj(x).props.iter().filter(|p| p.1.exists).map(|p| *p.0).collect::<Vec<_>>() {
+                self.put(x, n, &some);
+                self.lose(x, n);
+            }
+        }
+        none.join(&Ty::obj(x))
     }
     /// `match` gives all matches if the pattern is global, and otherwise what `exec` does.
     pub(super) fn matches(&mut self, by: &Ty, r: Reader) -> Ty {
@@ -233,6 +256,8 @@ impl Infer {
         if by.is_none() || with.is_none() {
             return Ty::none();
         }
+        let all_cases = self.in_any_case(&[this.clone(), by.clone(), with.clone()], r);
+        let [this, by, with] = &all_cases[..] else { unreachable!() };
         by.objs.list().iter().for_each(|&o| Self::note(&mut self.objs[o as usize].elem, r));
         if let Some(name) = self.replacer(all, by, with) {
             let g = self.library(r, &name);

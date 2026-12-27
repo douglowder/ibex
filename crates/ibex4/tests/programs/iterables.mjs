@@ -24,3 +24,12 @@ const all = [[1, 2], r, new Set([9]), new List(7, 8), new Count(2)]; let out = [
 const o = { a: 1, *[Symbol.iterator]() { yield* [this.a, this.b]; }, b: 2 }; log(o, Object.keys(o), JSON.stringify(o), [...o]); const o2 = { ...o, b: 3 }; log([...o2], o2); const o3 = Object.assign({}, o, { a: 'A' }); log([...o3]); for (const k in o) log(k); const o4 = { x: 1 }; o4[Symbol.iterator] = function* () { yield this.x; }; log([...o4], o4); delete o4[Symbol.iterator]; try { log([...o4]); } catch (e) { log(e.name); }
 for (const f of [() => new Map({}), () => { for (const x of { [Symbol.iterator]() { return 5; } }) ; }, () => { for (const x of { [Symbol.iterator]() { return { next() { return 1; } }; } }) ; }, () => { for (const x of 5) ; }, () => { let u; for (const x of u) ; }, () => Math.max(...{ b: 1 })]) try { f(); log('fine'); } catch (e) { log(e.name + ': ' + e.message); }
 const given = Object.assign({ x: 1 }, { *[Symbol.iterator]() { yield 1; yield 2; }, y: 2 }); console.log([...given], Object.keys(given)); class Rounds { constructor(n) { this.n = n; } } const rounds = Object.assign(new Rounds(2), { [Symbol.iterator]: function* () { yield this.n; } }); console.log([...rounds], rounds.n);
+// A copy can be gone over too, also one that had to ask a getter.
+{
+  const from = { get size() { return 2; }, *[Symbol.iterator]() { yield 1; yield this.size; } };
+  const copy = { ...from }, more = Object.assign({ size: 7 }, from);
+  console.log([...copy], [...more], Object.keys(copy).join());
+}
+// A copy of an object whose shape isn't known.
+const kinds = [{ a: 1 }, { get size() { return 2; }, *[Symbol.iterator]() { yield 1; yield this.size; } }, { b: 1, [Symbol.iterator]: () => [7].values() }];
+for (const x of kinds) { const c = { ...x }, d = Object.assign({}, x); try { console.log([...c], [...d]); } catch (e) { console.log(e.name); } }

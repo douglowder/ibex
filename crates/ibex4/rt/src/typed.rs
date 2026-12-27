@@ -1,4 +1,4 @@
-//! Typed arrays: how they are made from other things, and what they do differently from ordinary arrays.
+//! Typed arrays and buffers: how they are made, and what typed arrays do differently from ordinary ones.
 
 use crate::array::{self, len, put, raw};
 use crate::builtin::each;
@@ -6,8 +6,8 @@ use crate::fail::{self, Say};
 use crate::num::int32;
 use crate::ops::{to_number, truthy};
 use crate::vm::*;
-use crate::{builtin, num, object, ops, sys, text};
-use ibex4_abi::{self as abi, Kind, TYPED_SIZES, shape};
+use crate::{builtin, gc, num, object, ops, sys, text};
+use ibex4_abi::{self as abi, ARR_LEN, ARR_STORE, ELEM_BUFFER, ELEM_CAP, ELEM_DATA, Kind, MAX_LEN, NO_STORE, TYPED_NAMES, TYPED_OWNER, TYPED_SIZES, shape};
 
 fn is(vm: Vm, r: R) -> bool {
     vm.kind(r) == Kind::Typed
@@ -15,22 +15,137 @@ fn is(vm: Vm, r: R) -> bool {
 fn size(vm: Vm, r: R) -> u32 {
     TYPED_SIZES[(vm.shape(r) - shape::TYPED) as usize] as u32
 }
-/// A typed array from a length or from other values.
-pub fn from_values(vm: Vm, s: u32, v: V) -> Res<R> {
+/// Zeroed storage for so many bytes.
+fn bytes(vm: Vm, n: u32) -> R {
+    let size = (ELEM_DATA + n).next_multiple_of(8);
+    let e = gc::alloc(vm, size);
+    vm.set_d(e, shape::ELEM_BYTES as u64);
+    vm.set_d(e + ELEM_CAP, n as u64);
+    unsafe { core::ptr::write_bytes(vm.at(e + ELEM_DATA), 0, (size - ELEM_DATA) as usize) };
+    e
+}
+/// A typed array, or a buffer, over part of some storage, or over nothing.
+fn view(vm: Vm, s: u32, e: R, from: u32, n: u32) -> R {
+    let a = gc::alloc(vm, abi::TYPED_SIZE);
+    vm.set_d(a, s as u64);
+    vm.set_w(a + ARR_LEN, n);
+    vm.set_w(a + ARR_STORE, if e == 0 { NO_STORE } else { e + ELEM_DATA + from });
+    vm.set_d(a + TYPED_OWNER, e as u64);
+    a
+}
+pub fn new(vm: Vm, s: u32, n: u32) -> R {
+    let e = if n == 0 { 0 } else { bytes(vm, n * TYPED_SIZES[(s - shape::TYPED) as usize] as u32) };
+    view(vm, s, e, 0, n)
+}
+/// The same elements from some position on.
+pub fn sub(vm: Vm, r: R, from: u32, n: u32) -> R {
+    view(vm, vm.shape(r), vm.w(r + TYPED_OWNER), offset(vm, r) + from * size(vm, r), n)
+}
+/// How many bytes of its storage come before a typed array.
+pub fn offset(vm: Vm, r: R) -> u32 {
+    match vm.w(r + TYPED_OWNER) {
+        0 => 0,
+        e => vm.w(r + ARR_STORE) - ELEM_DATA - e,
+    }
+}
+/// The one buffer for what a typed array looks at.
+pub fn buffer(vm: Vm, r: R) -> R {
+    let mut e = vm.w(r + TYPED_OWNER);
+    if e == 0 {
+        e = bytes(vm, 0);
+        vm.set_w(r + ARR_STORE, e + ELEM_DATA);
+        vm.set_w(r + TYPED_OWNER, e);
+        vm.barrier(r);
+    }
+    if vm.w(e + ELEM_BUFFER) == 0 {
+        let n = vm.w(e + ELEM_CAP);
+        if n > MAX_LEN {
+            array::too_long();
+        }
+        let b = view(vm, shape::BUFFER, e, 0, n);
+        vm.set_w(e + ELEM_BUFFER, b);
+        vm.barrier(e);
+    }
+    vm.w(e + ELEM_BUFFER)
+}
+pub fn new_buffer(vm: Vm, n: u32) -> R {
+    let e = bytes(vm, n);
+    let b = view(vm, shape::BUFFER, e, 0, n);
+    vm.set_w(e + ELEM_BUFFER, b);
+    b
+}
+/// A copy of part of a buffer.
+pub fn cut(vm: Vm, r: R, from: u32, to: u32) -> R {
+    let n = to.max(from) - from;
+    let b = new_buffer(vm, n);
+    unsafe { core::ptr::copy_nonoverlapping(vm.at(vm.w(r + ARR_STORE) + from), vm.at(vm.w(b + ARR_STORE)), n as usize) };
+    b
+}
+/// A position or a length, which can't be negative.
+fn index(vm: Vm, v: V) -> Res<Option<i64>> {
+    let k = num::integer(if v == UNDEF { 0.0 } else { to_number(vm, v)? });
+    Ok((0..=9007199254740991).contains(&k).then_some(k))
+}
+pub fn bad_length<T>(vm: Vm, n: V) -> Res<T> {
+    fail::fail(vm, fail::RANGE, &[Say::Text("Invalid typed array length: "), Say::Value(n)])
+}
+/// A buffer from what a program gives as its length.
+pub fn buffer_of(vm: Vm, n: V, how: V) -> Res<R> {
+    let k = index(vm, n)?.filter(|&n| n < 1 << 53);
+    if how != UNDEF {
+        sys::unsupported("options for `ArrayBuffer`");
+    }
+    match k {
+        None => vm.range_error("Invalid array buffer length"),
+        Some(k) if k > MAX_LEN as i64 => array::too_long(),
+        Some(k) => Ok(new_buffer(vm, k as u32)),
+    }
+}
+/// A typed array that looks at a buffer.
+fn over(vm: Vm, s: u32, b: R, from: V, len: V) -> Res<R> {
+    let k = (s - shape::TYPED) as usize;
+    let (z, total) = (TYPED_SIZES[k] as i64, vm.w(b + ARR_LEN) as i64);
+    let bad = |x: V| fail::fail(vm, fail::RANGE, &[Say::Text("Start offset "), Say::Value(x), Say::Text(" is outside the bounds of the buffer")]);
+    let Some(at) = index(vm, from)? else { return bad(from) };
+    if at % z != 0 {
+        return fail::fail(vm, fail::RANGE, &[Say::Text("start offset of "), Say::Text(TYPED_NAMES[k]), Say::Text(" should be a multiple of "), Say::Value(abi::int(z as i32))]);
+    }
+    let n = if len == UNDEF {
+        if total % z != 0 {
+            return fail::fail(vm, fail::RANGE, &[Say::Text("byte length of "), Say::Text(TYPED_NAMES[k]), Say::Text(" should be a multiple of "), Say::Value(abi::int(z as i32))]);
+        }
+        if at > total {
+            return bad(num(at as f64));
+        }
+        (total - at) / z
+    } else {
+        match index(vm, len)? {
+            Some(n) if n <= total && at + n * z <= total => n,
+            Some(n) => return bad_length(vm, num(n as f64)),
+            None => return bad_length(vm, len),
+        }
+    };
+    Ok(view(vm, s, vm.w(b + TYPED_OWNER), at as u32, n as u32))
+}
+/// A typed array from a length, from other values, or over a buffer.
+pub fn from_values(vm: Vm, s: u32, v: V, from: V, len: V) -> Res<R> {
+    if is_ref(v) && vm.kind(v as R) == Kind::Buffer {
+        return over(vm, s, v as R, from, len);
+    }
     if !is_ref(v) || nullish(v) || !object::is_object(vm, v as R) {
         let n = if v == UNDEF { 0.0 } else { to_number(vm, v)? };
         let k = num::integer(n);
         if k < 0 || k > 9007199254740991 {
-            return fail::fail(vm, fail::RANGE, &[Say::Text("Invalid typed array length: "), Say::Value(num(n))]);
+            return bad_length(vm, num(n));
         }
-        if k > abi::MAX_LEN as i64 {
+        if k > MAX_LEN as i64 {
             array::too_long();
         }
-        return Ok(array::new_typed(vm, s, k as u32));
+        return Ok(new(vm, s, k as u32));
     }
     let r = v as R;
     if matches!(vm.kind(r), Kind::Arr | Kind::Typed) && plain(vm, r) {
-        let t = array::new_typed(vm, s, len(vm, r));
+        let t = new(vm, s, self::len(vm, r));
         copy(vm, r, t, 0);
         return Ok(t);
     }
@@ -38,7 +153,7 @@ pub fn from_values(vm: Vm, s: u32, v: V) -> Res<R> {
         sys::unsupported("a typed array made from something that isn't a list");
     }
     let list = array::items(vm, v, 0)?;
-    let t = array::new_typed(vm, s, list.len() as u32);
+    let t = new(vm, s, list.len() as u32);
     for (i, x) in list.iter().enumerate() {
         put(vm, t, i as u32, num(to_number(vm, x)?));
     }
@@ -105,14 +220,14 @@ pub fn set(vm: Vm, r: R, from: V, at: i64) -> Res<()> {
 /// A copy of a part.
 pub fn part(vm: Vm, r: R, from: u32, to: u32) -> R {
     let (n, z) = (to.max(from) - from, size(vm, r));
-    let t = array::new_typed(vm, vm.shape(r), n);
+    let t = new(vm, vm.shape(r), n);
     unsafe { core::ptr::copy_nonoverlapping(vm.at(vm.w(r + abi::ARR_STORE) + from * z), vm.at(vm.w(t + abi::ARR_STORE)), (n * z) as usize) };
     t
 }
 
 // ----- methods called as values -----
 pub fn map(vm: Vm, r: R, f: V, own: V) -> Res<R> {
-    let out = array::new_typed(vm, vm.shape(r), len(vm, r));
+    let out = new(vm, vm.shape(r), len(vm, r));
     each(vm, r, f, own, |i, _, y| {
         put(vm, out, i, num(to_number(vm, y)?));
         Ok(true)
@@ -120,7 +235,7 @@ pub fn map(vm: Vm, r: R, f: V, own: V) -> Res<R> {
     Ok(out)
 }
 pub fn filter(vm: Vm, r: R, f: V, own: V) -> Res<R> {
-    let (out, mut n) = (array::new_typed(vm, vm.shape(r), len(vm, r)), 0);
+    let (out, mut n) = (new(vm, vm.shape(r), len(vm, r)), 0);
     each(vm, r, f, own, |_, x, y| {
         if truthy(vm, y) {
             put(vm, out, n, x);
@@ -140,15 +255,25 @@ pub fn with(vm: Vm, r: R, at: V, x: V) -> Res<R> {
     put(vm, out, i as u32, num(x));
     Ok(out)
 }
-/// What they have besides their methods and `length`.
+/// What they and buffers have besides their methods and `length`.
 pub fn get(vm: Vm, r: R, name: R) -> Option<V> {
     if builtin::ordinary(vm, name) {
         return None;
     }
     let t = text::text(vm, name);
     let is = |s: &'static str| t.same(text::Text::One(s.as_bytes()));
-    if is("BYTES_PER_ELEMENT") {
-        return Some(abi::int(size(vm, r) as i32));
+    if vm.kind(r) == Kind::Buffer {
+        return match () {
+            _ if is("byteLength") || is("maxByteLength") => Some(abi::int(len(vm, r) as i32)),
+            _ if is("detached") || is("resizable") => Some(builtin::boolean_value(false)),
+            _ => None,
+        };
     }
-    is("byteLength").then(|| num(len(vm, r) as f64 * size(vm, r) as f64))
+    match () {
+        _ if is("BYTES_PER_ELEMENT") => Some(abi::int(size(vm, r) as i32)),
+        _ if is("byteLength") => Some(num(len(vm, r) as f64 * size(vm, r) as f64)),
+        _ if is("byteOffset") => Some(num(offset(vm, r) as f64)),
+        _ if is("buffer") => Some(abi::reference(buffer(vm, r))),
+        _ => None,
+    }
 }

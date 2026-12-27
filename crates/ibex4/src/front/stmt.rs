@@ -34,9 +34,8 @@ impl<'a> Front<'a> {
                     let v = self.undef();
                     self.write(Var::Sym(s), v);
                 }
-                Storage::Global(g) if !lexical && !self.scoping.symbol_flags(s).is_function() => {
-                    let v = self.undef();
-                    self.emit(Op::InitGlobal(g), &[v], 0);
+                Storage::Global(g) if self.p.globals[g as usize].hoisted => {
+                    self.emit(Op::Hoist(g), &[], 0);
                 }
                 _ => {}
             }
@@ -113,14 +112,14 @@ impl<'a> Front<'a> {
             Statement::DoWhileStatement(w) => self.looping(Some(&w.test), None, &w.body, labels, true, None),
             Statement::ForOfStatement(f) => {
                 if f.r#await {
-                    self.unsupported(f.span, "for await");
+                    return self.for_await(f, labels);
                 }
                 if let (Some([o]), false) = (self.of_object(&f.right, "entries"), self.own_getters) {
                     let (o, pos) = (self.expr(o.to_expression()), f.right.span().start);
                     let (names, vals) = (self.ask("Object.keys", &[o], pos), self.ask("Object.values", &[o], pos));
                     return self.iterate(names, &f.left, &f.body, labels, f.scope_id.get(), Some(Over::Pairs(vals)), f.span);
                 }
-                let v = self.expr(&f.right);
+                let v = self.items(&f.right);
                 let v = self.over(v, f.right.span().start);
                 let it = self.emit(Op::IterInit, &[v], f.right.span().start);
                 self.tell(it, said::iterated(&f.right));
@@ -151,7 +150,10 @@ impl<'a> Front<'a> {
             Statement::ContinueStatement(c) => self.leave(c.label.as_ref().map(|l| l.name.as_str()), true),
             Statement::ReturnStatement(r) => {
                 let v = match &r.argument {
-                    Some(e) => self.expr(e),
+                    Some(e) => {
+                        let v = self.expr(e);
+                        if self.answers() { self.wait_for(v, e.span().start) } else { v }
+                    }
                     None => self.undef(),
                 };
                 self.exit(0, Term::Ret(Some(v)));
@@ -188,6 +190,7 @@ impl<'a> Front<'a> {
     fn declaration(&mut self, d: &'a VariableDeclaration<'a>) {
         for v in &d.declarations {
             match &v.init {
+                Some(e) if self.taken_from(&v.id, e) => {}
                 Some(e) => {
                     let x = self.named(e, v.id.get_binding_identifier().map(|i| i.name.as_str()));
                     self.cx.said = Some((said::said(e), said::declared(e)));
@@ -200,6 +203,20 @@ impl<'a> Front<'a> {
                 }
             }
         }
+    }
+    /// `const { floor, max } = Math` is several declarations, as programs can't have such an object itself.
+    fn taken_from(&mut self, p: &'a BindingPattern<'a>, e: &'a Expression<'a>) -> bool {
+        let (BindingPattern::ObjectPattern(o), Expression::Identifier(i)) = (p, e.get_inner_expression()) else { return false };
+        let known = |k: &PropertyKey<'a>| matches!(k, PropertyKey::StaticIdentifier(_));
+        if !matches!(&*i.name, "JSON" | "Math" | "performance") || self.symbol(i).is_some() || o.rest.is_some() || !o.properties.iter().all(|p| known(&p.key)) {
+            return false;
+        }
+        for p in &o.properties {
+            let PropertyKey::StaticIdentifier(k) = &p.key else { continue };
+            let x = self.namespace(&i.name, &k.name, p.span).unwrap();
+            self.bind(&p.value, x, true);
+        }
+        true
     }
 
     // ----- loops -----
@@ -292,7 +309,7 @@ impl<'a> Front<'a> {
             }
             None => {}
         }
-        self.cx.ctl.push(Ctl::Loop { labels, brk: exit, cont, iter: over.is_none().then_some(it) });
+        self.cx.ctl.push(Ctl::Loop { labels, brk: exit, cont, iter: over.is_none().then_some((it, None)) });
         let turn = |l: &mut Self| {
             match left {
                 ForStatementLeft::VariableDeclaration(d) => l.bind(&d.declarations[0].id, v, true),
@@ -315,6 +332,19 @@ impl<'a> Front<'a> {
 
     /// Runs part of an iteration. If that throws, the iteration is over.
     pub(crate) fn closing(&mut self, it: V, pos: u32, part: impl FnOnce(&mut Self)) {
+        self.guarded(pos, part, |l| {
+            l.emit(Op::IterFail, &[it], pos);
+        });
+    }
+    /// The same with something else to do about the exception, which goes on after that.
+    pub(super) fn guarded(&mut self, pos: u32, part: impl FnOnce(&mut Self), failed: impl FnOnce(&mut Self)) {
+        self.guard(pos, part, |l, e| {
+            failed(l);
+            l.end(Term::Throw(e));
+        });
+    }
+    /// Runs part of the program, and something else if that throws.
+    pub(super) fn guard(&mut self, pos: u32, part: impl FnOnce(&mut Self), failed: impl FnOnce(&mut Self, V)) {
         let (inside, landing, out) = (self.block(), self.block(), self.block());
         self.end(Term::Try(inside, landing));
         let outer = self.cx.handler.replace(landing);
@@ -327,18 +357,21 @@ impl<'a> Front<'a> {
         self.start(landing);
         self.forget(None);
         let e = self.emit(Op::Caught, &[], pos);
-        self.emit(Op::IterFail, &[it], pos);
-        self.end(Term::Throw(e));
+        failed(self, e);
+        self.jump(out);
         self.start(out);
     }
 
     // ----- generators -----
     /// Gives a value to whoever runs the generator, who can go on with it, or throw or return from here.
     pub(crate) fn yield_one(&mut self, v: V, pos: u32) -> V {
+        if self.answers() {
+            return self.give(v, pos);
+        }
         // When nothing around this has to know that the generator was stopped, the way in takes care of it.
         if !self.cx.ctl.iter().any(|c| matches!(c, Ctl::Region(_) | Ctl::Finally(_))) {
             let y = self.emit(Op::Yield, &[v], pos);
-            self.forget(None);
+            self.waited();
             return y;
         }
         let (y, raise, leave) = self.suspend(v, pos);
@@ -358,13 +391,16 @@ impl<'a> Front<'a> {
         let m = self.emit(Op::Mode, &[], pos);
         let (go, raise, leave) = (self.block(), self.block(), self.block());
         let mode = |k: f64| Const::Num(F::new(k));
+        self.waited();
         self.end(Term::Cases(m, vec![(mode(split::THROW), raise), (mode(split::RETURN), leave)], go));
         self.start(go);
-        self.forget(None);
         (y, raise, leave)
     }
     /// `yield*`: gives everything that something else gives, and passes on whatever comes back.
     pub(crate) fn yield_all(&mut self, v: V, pos: u32) -> V {
+        if self.answers() {
+            return self.unsupported(Span::new(pos, pos), "`yield*` in an async generator");
+        }
         let v = if self.p.iterator.is_some() {
             let all = self.emit(Op::Bool(true), &[], pos);
             self.ask("%iterable", &[v, all], pos)
@@ -420,10 +456,12 @@ impl<'a> Front<'a> {
         while self.cx.ctl.len() > depth {
             let c = self.cx.ctl.pop().unwrap();
             match &c {
-                Ctl::Loop { iter: Some(it), .. } => {
-                    let it = *it;
-                    self.emit(Op::IterClose, &[it], 0);
-                }
+                Ctl::Loop { iter: Some((it, waits)), .. } => match (*it, *waits) {
+                    (it, Some(pos)) => self.stop_asking(it, pos, true),
+                    (it, None) => {
+                        self.emit(Op::IterClose, &[it], 0);
+                    }
+                },
                 Ctl::Region(h) => {
                     let (h, b) = (*h, self.block());
                     self.cx.handler = h;
@@ -453,7 +491,7 @@ impl<'a> Front<'a> {
         self.exit(i + if is_loop && !cont { 0 } else { 1 }, Term::Jmp(to));
     }
     /// Leaves everything above `depth` and ends the block. What follows in the text is where this was.
-    fn exit(&mut self, depth: usize, t: Term) {
+    pub(super) fn exit(&mut self, depth: usize, t: Term) {
         let returned = if let Term::Ret(v) = t { v } else { None };
         let (handler, leaving) = (self.cx.handler, std::mem::replace(&mut self.cx.leaving, returned));
         self.unwind(depth);
@@ -464,7 +502,7 @@ impl<'a> Front<'a> {
     // ----- switch -----
     fn constant(&self, e: &Expression) -> Option<Const> {
         Some(match e.without_parentheses() {
-            Expression::StringLiteral(s) => Const::Str(self.p.atoms.0.get_index_of(s.value.as_bytes())? as Atom),
+            Expression::StringLiteral(s) => Const::Str(self.p.atoms.find_bytes(s.value.as_bytes())?),
             Expression::NumericLiteral(n) => Const::Num(F::new(n.value)),
             Expression::BooleanLiteral(b) => Const::Bool(b.value),
             Expression::NullLiteral(_) => Const::Null,

@@ -12,7 +12,7 @@ impl Infer {
         self.changed = None;
         for f in 0..self.fns.len() {
             for b in (0..self.fns[f].live.len()).filter(|&b| self.fns[f].live[b]).collect::<Vec<_>>() {
-                self.queue(Work::Block(f as FnId, b as B));
+                self.queue(Work::Block(f as FnId, b as B, ALL));
             }
         }
         self.settle();
@@ -27,14 +27,21 @@ impl Infer {
     fn digest(&self) -> u64 {
         let mut h = rustc_hash::FxHasher::default();
         for x in &self.objs {
-            [x.dict, x.error, x.bare, x.rootless, x.holes, x.gaps, x.shrinks, x.beside, x.frozen, x.cloned, x.generic, x.tuple.is_some()].hash(&mut h);
-            (x.props.len(), x.over.len(), x.proto).hash(&mut h);
+            [x.dict, x.sheds, x.numbered, x.filled, x.symbolic, x.error, x.bare, x.rootless, x.holes, x.gaps, x.shrinks, x.beside, x.frozen, x.cloned, x.generic, x.tuple.is_some()].hash(&mut h);
+            (x.over.len(), x.proto, x.names.out()).hash(&mut h);
             for (n, p) in &x.props {
-                [p.always, p.born, p.lost, p.behind, p.exists, p.get.is_some(), p.set.is_some(), p.assigned, p.stored, p.guarded, p.hidden, p.lent, p.late].hash(&mut h);
-                (n, p.beside).hash(&mut h);
+                let flags = [p.always, p.born, p.lost, p.behind, p.removed, p.exists, p.get.is_some(), p.set.is_some(), p.assigned, p.stored, p.guarded, p.hidden, p.lent, p.late];
+                // If nothing is said of a name, somebody only asked for it.
+                if flags.contains(&true) || p.beside != [None; 2] {
+                    (flags, n, p.beside).hash(&mut h);
+                }
             }
         }
+        self.adopt.digest().hash(&mut h);
         self.fns.iter().for_each(|x| (x.reached, x.escapes, x.once, x.rest).hash(&mut h));
+        (self.makers.len(), self.valued.len(), self.views.len(), self.buffers.values().filter(|b| b.is_some()).count(), self.buffers.len()).hash(&mut h);
+        self.in_all.values().map(|x| x.len()).sum::<usize>().hash(&mut h);
+        (self.askers.len(), self.traps.len(), self.asked_for.values().map(|x| x.len()).sum::<usize>()).hash(&mut h);
         h.finish()
     }
 }

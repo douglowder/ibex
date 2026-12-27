@@ -489,15 +489,6 @@ pub fn items(vm: Vm, v: V, pairs: u32) -> Res<Held> {
     }
     Ok(out)
 }
-pub fn new_typed(vm: Vm, s: u32, n: u32) -> R {
-    let bytes = n as u64 * TYPED_SIZES[(s - shape::TYPED) as usize] as u64;
-    let store = if n == 0 { NO_STORE } else { storage(vm, shape::ELEM_RAW8, bytes.div_ceil(8) as u32, 8, 0) };
-    let a = gc::alloc(vm, ARR_SIZE);
-    vm.set_d(a, s as u64);
-    vm.set_w(a + ARR_LEN, n);
-    vm.set_w(a + ARR_STORE, store);
-    a
-}
 /// Orders a typed array by value, with -0 before 0 and NaN last.
 pub fn sort_typed(vm: Vm, a: R) {
     let (at, n) = (vm.at(vm.w(a + ARR_STORE)), len(vm, a) as usize);

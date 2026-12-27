@@ -28,6 +28,16 @@ pub type Res<T> = Result<T, Thrown>;
 #[repr(transparent)]
 pub struct Vm(pub *mut u8);
 
+/// What the instances of one of the program's classes inherit from.
+pub struct Class {
+    pub at: R,
+    pub name: R,
+    /// Does it say itself whose it is, under `constructor`?
+    pub named: bool,
+    /// The place of the built-in class of errors that it extends, counted from 1.
+    pub error: u8,
+}
+
 /// What the runtime keeps outside the cage.
 pub struct State {
     pub p: &'static abi::Program,
@@ -50,14 +60,22 @@ pub struct State {
     /// Arrays whose elements are being turned into text.
     pub joining: Vec<R>,
     pub names: crate::text::Names,
-    /// Prototypes and the names of their classes.
-    pub classes: Vec<(R, R)>,
+    pub classes: Vec<Class>,
+    /// The shape of objects that say themselves what they inherit from, or 0, and what the last of them said.
+    pub inside: u32,
+    pub heir: R,
+    /// Can such objects inherit setters or read-only properties?
+    pub guarded: bool,
+    /// Places in the program that remember steps between shapes.
+    pub places: Vec<R>,
+    /// Those that remember what objects inherit, or that they don't.
+    pub reads: Vec<R>,
     pub tasks: crate::promise::Tasks,
     pub printing: crate::json::Memory,
     pub parsing: crate::parse::Memory,
     pub regexes: crate::regex::Programs,
     /// Memory for text that is being put together, when nothing is using it.
-    pub scratch: Vec<u8>,
+    pub scratch: (Vec<u8>, Vec<u16>),
     /// The same for a list of names.
     pub naming: Vec<R>,
     /// Lists of names that objects were made from more than once.
@@ -65,15 +83,23 @@ pub struct State {
     /// How objects of one shape are copied to objects of another.
     pub copies: Vec<crate::listing::Plan>,
     /// What adding a property to an ordinary object did to its shape, lately.
-    pub grown: [crate::object::Grown; 256],
+    pub grown: [crate::object::Grown; crate::object::GROWN],
     /// The last such step.
     pub step: crate::object::Grown,
     /// Has a dictionary been given a name that is a whole number, but too large for its keys?
     pub large: bool,
+    /// Has one been given a symbol for a name, which nothing lists?
+    pub symbolic: bool,
+    /// The symbols of the registry that the compiler doesn't know.
+    pub registry: Vec<R>,
     /// How errors were filled in.
     pub errors: Vec<crate::object::Filled>,
     /// The last one that was used.
     pub form: usize,
+    pub console: crate::console::Console,
+    pub zone: crate::date::Zone,
+    /// Ways to compare texts that were asked for.
+    pub orders: Vec<crate::locale::How>,
     pub start: u64,
     pub random: [u64; 2],
     #[cfg(debug_assertions)]
@@ -124,9 +150,14 @@ impl Vm {
     pub fn kind_of(self, shape: u32) -> Kind {
         self.get(record(shape) + sh::KIND)
     }
+    /// Whoever asks this doesn't expect a proxy. There's `proxy::is` for those that do.
     #[inline(always)]
     pub fn kind(self, r: R) -> Kind {
-        self.kind_of(self.shape(r))
+        let k = self.kind_of(self.shape(r));
+        if k == Kind::Proxy {
+            crate::proxy::met();
+        }
+        k
     }
     #[inline(always)]
     pub fn s(self) -> &'static mut State {

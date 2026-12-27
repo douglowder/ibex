@@ -13,8 +13,9 @@ use super::forms::{from, From};
 use crate::ir::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// How much of a loop may be copied, in instructions.
+/// How much of a loop may be copied, in instructions, and how much more for each variable that rare paths spoil.
 const LONGEST: usize = 200;
+const EACH: usize = 48;
 /// How many instructions may be copied for each load that no longer has to be in the loop.
 const WORTH: usize = 32;
 
@@ -26,7 +27,7 @@ pub fn run(f: &mut Func, facts: &Facts) -> bool {
     loop {
         let d = Dom::new(f);
         let l = Loops::new(f, &d);
-        let Some(i) = (0..l.header.len()).find(|&i| !done.contains(&l.header[i]) && !l.parent.contains(&Some(i)) && !f.b(l.header[i]).cold) else { return any };
+        let Some(i) = (0..l.header.len()).find(|&i| !done.contains(&l.header[i]) && !f.b(l.header[i]).cold) else { return any };
         let h = l.header[i];
         done.insert(h);
         let blocks = l.blocks[i].clone();
@@ -45,20 +46,25 @@ pub fn run(f: &mut Func, facts: &Facts) -> bool {
         let spoiled: Vec<V> = back.iter().flat_map(|&(c, s)| spoils(f, c, s)).collect();
         let stays = !spoiled.is_empty() && carried(f, h, &blocks, &spoiled);
         let mut part = if stays { blocks.clone() } else { follow(f, h, &blocks, &back) };
+        let longest = (LONGEST + EACH * spoiled.len()).min(room);
         if spoiled.is_empty() {
+            // What a loop around others loads again is a small part of its work.
+            if l.parent.contains(&Some(i)) {
+                continue;
+            }
             let (after, loads) = forgets(f, facts, &blocks);
             back.retain(|x| after.contains(&x.0));
             part = follow(f, h, &blocks, &back);
             if back.is_empty() || size(f, &part) > WORTH * loads {
                 continue;
             }
-        } else if !stays && size(f, &part) > LONGEST.min(room) {
+        } else if !stays && size(f, &part) > longest {
             // In a long loop, only what follows the rare paths that spoil something.
             back.retain(|&(c, s)| !spoils(f, c, s).is_empty());
             part = follow(f, h, &blocks, &back);
         }
         let size = size(f, &part);
-        if size > LONGEST.min(room) {
+        if size > longest {
             continue;
         }
         room -= size.max(1);

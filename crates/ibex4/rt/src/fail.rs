@@ -3,7 +3,7 @@
 use crate::ops::to_str;
 use crate::text::{self, Out};
 use crate::vm::*;
-use crate::{object, sys};
+use crate::{object, symbol, sys};
 use ibex4_abi::{self as abi, Kind};
 
 /// A piece of a message.
@@ -17,6 +17,7 @@ use Say::*;
 
 pub const TYPE: i32 = 1;
 pub const RANGE: i32 = 2;
+pub const URI: i32 = 6;
 
 pub fn fail<T>(vm: Vm, kind: i32, parts: &[Say]) -> Res<T> {
     let Err(e) = say(vm, kind, parts);
@@ -36,13 +37,17 @@ fn say(vm: Vm, kind: i32, parts: &[Say]) -> Res<core::convert::Infallible> {
 }
 /// Writes a value without running any of the program.
 fn write(vm: Vm, o: &mut Out, v: V) {
+    if is_ref(v) && symbol::is(vm, v as R) {
+        return symbol::write(vm, o, v as R);
+    }
     if !is_ref(v) || !object::is_object(vm, v as R) {
         return if let Ok(s) = to_str(vm, v) { o.text(text::text(vm, s)) };
     }
     match vm.kind(v as R) {
         Kind::Arr => o.ascii(b"[object Array]"),
+        Kind::Standard if crate::standard::class(vm, v as R) == "Array" => o.ascii(b"[object Array]"),
         Kind::Regex => o.ascii(b"[object RegExp]"),
-        kind @ (Kind::Iter | Kind::Generator | Kind::Typed) => {
+        kind @ (Kind::Iter | Kind::Generator | Kind::Stream | Kind::Typed) => {
             o.ascii(b"[object ");
             o.ascii(if kind == Kind::Typed { abi::TYPED_NAMES[(vm.shape(v as R) - abi::shape::TYPED) as usize] } else { crate::map::tag(vm, v as R) }.as_bytes());
             o.push(b']' as u16);
@@ -75,7 +80,7 @@ fn write(vm: Vm, o: &mut Out, v: V) {
 fn nameless(vm: Vm, v: V) -> bool {
     let n = &vm.s().names;
     let made = constructor(vm, v as R);
-    object::proto(vm, v as R) == abi::EMPTY || object::given(vm, v, n.to_string) || made.is_some_and(|f| !crate::callable(vm, f) || text::len(vm, object::function_name(vm, f as R) as R) == 0)
+    crate::proto::rootless(vm, v as R) || object::given(vm, v, n.to_string) || made.is_some_and(|f| !crate::callable(vm, f) || text::len(vm, object::function_name(vm, f as R) as R) == 0)
 }
 /// The value of an object's own property `constructor`.
 fn constructor(vm: Vm, r: R) -> Option<V> {
@@ -93,8 +98,12 @@ fn made(vm: Vm, o: &mut Out, r: R) {
         _ if class != 0 => o.text(text::text(vm, class)),
         Kind::Map => o.ascii(b"Map"),
         Kind::Set => o.ascii(b"Set"),
+        Kind::WeakMap => o.ascii(b"WeakMap"),
+        Kind::WeakSet => o.ascii(b"WeakSet"),
         Kind::Regex => o.ascii(b"RegExp"),
         Kind::Promise => o.ascii(b"Promise"),
+        Kind::Buffer => o.ascii(b"ArrayBuffer"),
+        Kind::Standard => o.ascii(crate::standard::class(vm, r).as_bytes()),
         Kind::Arr => o.ascii(b"Array"),
         Kind::Typed => o.ascii(abi::TYPED_NAMES[(vm.shape(r) - abi::shape::TYPED) as usize].as_bytes()),
         _ => match object::error_kind(vm, r) {
@@ -109,6 +118,10 @@ fn made(vm: Vm, o: &mut Out, r: R) {
 pub fn nullish<T>(vm: Vm, v: V, name: Option<V>, set: bool) -> Res<T> {
     let (what, how) = if set { ("Cannot set properties of ", " (setting '") } else { ("Cannot read properties of ", " (reading '") };
     // V8 leaves out the keys that would run code to become text.
+    let iterator = vm.s().names.iterator;
+    if !set && iterator != 0 && name == Some(abi::reference(iterator)) {
+        return not_iterable(vm, v, 0);
+    }
     match name.filter(|&k| !is_ref(k) || !matches!(vm.kind(k as R), Kind::Arr | Kind::Typed | Kind::Regex)) {
         Some(k) => fail(vm, TYPE, &[Text(what), Value(v), Text(how), Value(k), Text("')")]),
         None => fail(vm, TYPE, &[Text(what), Value(v)]),
@@ -139,6 +152,7 @@ fn described(vm: Vm, v: V) -> [Say; 3] {
         Kind::Oddball => [Text("boolean "), Value(v), Text("")],
         Kind::Str1 | Kind::Str2 | Kind::Rope => [Text("string \""), Value(v), Text("\"")],
         Kind::Function | Kind::Builtin => [Text("function"), Text(""), Text("")],
+        Kind::Symbol => [Text("symbol"), Text(""), Text("")],
         _ => [Text("object"), Text(""), Text("")],
     }
 }
@@ -149,6 +163,24 @@ pub fn not_function<T>(vm: Vm, f: V, name: R) -> Res<T> {
     }
     let [a, b, c] = described(vm, f);
     fail(vm, TYPE, &[a, b, c, Text(" is not a function")])
+}
+pub fn not_constructor<T>(vm: Vm, f: V, name: R) -> Res<T> {
+    fail(vm, TYPE, &[Value(if name != 0 { abi::reference(name) } else { f }), Text(" is not a constructor")])
+}
+pub fn not_parent<T>(vm: Vm, v: V) -> Res<T> {
+    fail(vm, TYPE, &[Text("Class extends value "), Value(v), Text(" is not a constructor or null")])
+}
+/// A method that needs an object of its own class.
+pub fn not_receiver<T>(vm: Vm, v: V, method: R) -> Res<T> {
+    // Those of some classes are such objects themselves.
+    if is_ref(v) && (vm.kind(v as R) == Kind::Standard || v == crate::builtin::part_value(vm, "Function", "prototype")) {
+        crate::sys::unsupported("calling a method of a built-in class on what its instances inherit from");
+    }
+    // Some say it in a sentence of their own.
+    if text::text(vm, method).iter().last() == Some(b'.' as u16) {
+        return fail(vm, TYPE, &[Value(abi::reference(method))]);
+    }
+    fail(vm, TYPE, &[Text("Method "), Value(abi::reference(method)), Text(" called on incompatible receiver "), Value(v)])
 }
 pub fn no_throw<T>(vm: Vm) -> Res<T> {
     vm.type_error("The iterator does not provide a 'throw' method.")
@@ -192,6 +224,7 @@ pub fn not_callback<T>(vm: Vm, f: V) -> Res<T> {
         Kind::Free => o.ascii(b"type number ("),
         Kind::Oddball => o.ascii(b"type boolean ("),
         Kind::Str1 | Kind::Str2 | Kind::Rope => o.ascii(b"type string ("),
+        Kind::Symbol => o.ascii(b"type symbol ("),
         _ => {
             o.ascii(b"an instance of ");
             made(vm, &mut o, f as R);
@@ -221,17 +254,24 @@ pub fn fixed<T>(vm: Vm, v: V, name: R, getter: bool) -> Res<T> {
     let v = if is_ref(v) && vm.kind(v as R) == Kind::Function { Text("function") } else { Value(v) };
     fail(vm, TYPE, &[Text("Cannot assign to read only property '"), Value(name), Text("' of object '"), v, Text("'")])
 }
-/// Assigning a property of a number, a boolean or a string.
+/// Assigning a property of a number, a boolean, a symbol or a string.
 pub fn on_primitive<T>(vm: Vm, v: V, name: R) -> Res<T> {
-    let kind = if !is_ref(v) { "number" } else if vm.kind(v as R) == Kind::Oddball { "boolean" } else { "string" };
-    let there = kind == "string" && (name == vm.s().names.length || object::index(vm, name).is_some_and(|i| (i as usize) < text::len(vm, v as R)));
+    let kind = match if is_ref(v) { vm.kind(v as R) } else { Kind::Free } {
+        Kind::Free => "number",
+        Kind::Oddball => "boolean",
+        Kind::Symbol => "symbol",
+        _ => "string",
+    };
+    let there = kind == "symbol" && name == vm.s().names.tag || kind == "string" && (name == vm.s().names.length || object::index(vm, name).is_some_and(|i| (i as usize) < text::len(vm, v as R)));
     let (what, on) = if there { ("Cannot assign to read only property '", "' of ") } else { ("Cannot create property '", "' on ") };
     fail(vm, TYPE, &[Text(what), Value(abi::reference(name)), Text(on), Text(kind), Text(" '"), Value(v), Text("'")])
 }
 /// Something the language has and this runtime doesn't.
 pub fn missing(vm: Vm, name: R) -> ! {
     let mut s = b"the standard property `".to_vec();
-    text::view(vm, name).utf8(&mut s);
+    let mut o = Out::default();
+    if symbol::is(vm, name) { symbol::write(vm, &mut o, name) } else { o.text(text::text(vm, name)) }
+    text::text(vm, o.done(vm)).utf8(&mut s);
     s.push(b'`');
     sys::unsupported(&alloc::string::String::from_utf8_lossy(&s));
 }

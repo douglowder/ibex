@@ -3,6 +3,7 @@
 use super::said::said;
 use super::*;
 use crate::builtins::constant_of;
+use crate::ty;
 use oxc_ast_visit::{Visit, walk};
 use oxc_syntax::operator::*;
 
@@ -13,16 +14,32 @@ pub(crate) struct Special<'l, 'a> {
 impl<'a> Special<'_, 'a> {
     pub fn scan(&mut self, p: &'a oxc_ast::ast::Program<'a>) {
         self.visit_program(p);
+        let any = self.l.any_accessor || self.l.p.proxies;
+        self.l.getters = any || !self.l.accessors.is_empty();
+        self.l.number_getters = any || self.l.accessors.iter().any(|&a| self.l.p.atoms.is_numeric(a));
+        self.l.iterators |= self.l.p.iterator.is_some();
+    }
+    /// An accessor under a symbol.
+    fn symbolic(&mut self, a: Atom) {
+        self.l.accessors.insert(a);
+        self.l.p.coercions |= self.l.p.tag == Some(a);
     }
     fn key(&mut self, k: &PropertyKey, accessor: bool) {
         let Some(name) = k.static_name() else {
-            self.l.any_accessor |= accessor && !matches!(k, PropertyKey::PrivateIdentifier(_));
+            match k.as_expression().and_then(|e| self.l.symbol_named(e)) {
+                _ if !accessor || matches!(k, PropertyKey::PrivateIdentifier(_)) => {}
+                Some(a) => self.symbolic(a),
+                None => {
+                    self.l.any_accessor = true;
+                    self.l.p.coercions |= self.l.p.tag.is_some();
+                }
+            }
             return;
         };
         if accessor {
             self.special(&name.display().to_string());
         }
-        self.converts(&name.display().to_string());
+        self.converts(&name.display().to_string(), k.span().start);
     }
     fn special(&mut self, name: &str) {
         let a = self.l.p.atoms.str(name);
@@ -34,14 +51,29 @@ impl<'a> Special<'_, 'a> {
         self.l.any_accessor |= any;
         self.l.own_getters |= any;
     }
-    /// An object may get a method of this name, which conversions then call.
-    fn converts(&mut self, name: &str) {
-        self.l.p.coercions |= matches!(name, "valueOf" | "toString");
+    /// An object may get a method of this name, which conversions then call. Those of the language's own classes do nothing
+    /// that anyone else notices.
+    fn converts(&mut self, name: &str, pos: u32) {
+        let does = matches!(name, "valueOf" | "toString");
+        self.l.p.coercions |= does && !self.l.is_given(pos);
+        self.l.p.conversions |= does;
+        self.l.p.thens |= name == "then";
     }
 }
+/// Can a descriptor have a getter or a setter? What isn't written out here may.
+fn gives_getter(how: Option<&Expression>) -> bool {
+    let value = |p: &ObjectPropertyKind| matches!(p, ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some_and(|n| n != "get" && n != "set"));
+    !matches!(how.map(|e| e.get_inner_expression()), Some(Expression::ObjectExpression(o)) if o.properties.iter().all(value))
+}
 impl<'a> Visit<'a> for Special<'_, 'a> {
+    fn visit_function(&mut self, f: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+        self.l.iterators |= f.generator;
+        walk::walk_function(self, f, flags);
+    }
     fn visit_object_property(&mut self, p: &ObjectProperty<'a>) {
         self.key(&p.key, p.kind != PropertyKind::Init);
+        // Such a method can be called anything.
+        self.l.p.coercions |= p.computed && is_function(&p.value) && p.key.static_name().is_none() && self.l.symbol_named(p.key.to_expression()).is_none();
         self.l.own_getters |= p.kind != PropertyKind::Init;
         walk::walk_object_property(self, p);
     }
@@ -50,18 +82,36 @@ impl<'a> Visit<'a> for Special<'_, 'a> {
     }
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
         let Expression::StaticMemberExpression(m) = &c.callee else { return walk::walk_call_expression(self, c) };
-        let [_, name, how, ..] = &c.arguments[..] else { return walk::walk_call_expression(self, c) };
-        if m.property.name != "defineProperty" {
-            return walk::walk_call_expression(self, c);
-        }
-        // What isn't written out here may have a getter.
-        let value = |p: &ObjectPropertyKind| matches!(p, ObjectPropertyKind::ObjectProperty(p) if p.key.static_name().is_some_and(|n| n != "get" && n != "set"));
-        if !matches!(how, Argument::ObjectExpression(o) if o.properties.iter().all(value)) {
-            self.l.own_getters = true;
-            match name {
-                Argument::StringLiteral(s) => self.special(&s.value.display().to_string()),
-                _ => self.l.any_accessor = true,
+        match (m.property.name.as_str(), &c.arguments[..]) {
+            ("defineProperty", [_, name, how, ..]) => {
+                if gives_getter(how.as_expression()) {
+                    self.l.own_getters = true;
+                    match name {
+                        Argument::StringLiteral(s) => self.special(&s.value.display().to_string()),
+                        _ => match name.as_expression().and_then(|e| self.l.symbol_named(e)) {
+                            Some(a) => self.symbolic(a),
+                            None => self.l.any_accessor = true,
+                        },
+                    }
+                }
             }
+            ("defineProperties", [_, Argument::ObjectExpression(all), ..]) => {
+                for p in &all.properties {
+                    match p {
+                        ObjectPropertyKind::ObjectProperty(p) if p.kind == PropertyKind::Init => {
+                            if gives_getter(Some(&p.value)) {
+                                self.l.own_getters = true;
+                                self.key(&p.key, true);
+                            }
+                        }
+                        _ => {
+                            self.l.own_getters = true;
+                            self.l.any_accessor = true;
+                        }
+                    }
+                }
+            }
+            _ => return walk::walk_call_expression(self, c),
         }
         self.visit_expression(&m.object);
         self.visit_arguments(&c.arguments);
@@ -70,26 +120,45 @@ impl<'a> Visit<'a> for Special<'_, 'a> {
         self.key(&p.key, false);
         walk::walk_property_definition(self, p);
     }
+    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
+        if self.l.is_console(&m.object) {
+            return self.visit_identifier_name(&m.property);
+        }
+        walk::walk_static_member_expression(self, m);
+    }
+    fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+        if i.name == "console" && self.l.symbol(i).is_none() {
+            self.l.need_console();
+        }
+    }
     fn visit_simple_assignment_target(&mut self, t: &SimpleAssignmentTarget<'a>) {
         if let SimpleAssignmentTarget::StaticMemberExpression(m) = t {
-            self.converts(&m.property.name);
+            if self.l.is_console(&m.object) {
+                self.l.need_console();
+            }
+            self.converts(&m.property.name, m.span.start);
         }
         walk::walk_simple_assignment_target(self, t);
     }
     fn visit_string_literal(&mut self, s: &StringLiteral<'a>) {
         self.defines(&s.value.display().to_string());
-        self.converts(&s.value.display().to_string());
+        self.converts(&s.value.display().to_string(), s.span.start);
     }
     fn visit_method_definition(&mut self, m: &MethodDefinition<'a>) {
         self.key(&m.key, m.kind.is_accessor());
         walk::walk_method_definition(self, m);
     }
     fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::ComputedMemberExpression(m) = &a.left {
+            self.l.p.thens |= matches!(&m.expression, Expression::StringLiteral(s) if s.value == "then");
+            self.l.p.coercions |= is_function(&a.right) && self.l.symbol_named(&m.expression).is_none();
+        }
         if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+            self.l.p.thens |= m.property.name == "then";
             if matches!(&m.object, Expression::Identifier(i) if i.name == "globalThis") {
                 let name = self.l.p.atoms.str(&m.property.name);
                 if !self.l.global_props.contains_key(&name) {
-                    self.l.p.globals.push(GlobalInfo { name: m.property.name.to_string(), constant: false, declared: false });
+                    self.l.p.globals.push(GlobalInfo { name: m.property.name.to_string(), constant: false, declared: false, hoisted: false, scope: u32::MAX });
                     self.l.global_props.insert(name, self.l.p.globals.len() as u32 - 1);
                 }
             }
@@ -98,22 +167,31 @@ impl<'a> Visit<'a> for Special<'_, 'a> {
     }
 }
 
-/// Globals that a JavaScript host has and this compiler doesn't, or only as part of another name. Any other undeclared
-/// name is an error the program itself would raise.
-const STANDARD: &[&str] = &[
-    "AbortController", "AbortSignal", "AggregateError", "ArrayBuffer", "AsyncDisposableStack", "Atomics", "BigInt",
-    "BigInt64Array", "BigUint64Array", "Blob", "BroadcastChannel", "Buffer", "Bun", "CompressionStream", "CryptoKey",
-    "CustomEvent", "DOMException", "DataView", "Date", "DecompressionStream", "Deno", "DisposableStack", "Event",
-    "EventTarget", "File", "FinalizationRegistry", "Float16Array", "FormData", "Function", "HTMLRewriter", "Headers", "Intl",
-    "Iterator", "JSON", "Math", "MessageChannel", "MessageEvent", "MessagePort", "Object", "Promise", "Proxy",
-    "ReadableStream", "Reflect", "Request", "Response", "SharedArrayBuffer", "SuppressedError", "Symbol", "TextDecoder",
-    "TextEncoder", "TransformStream", "URL", "URLPattern", "URLSearchParams", "WeakMap", "WeakRef", "WeakSet",
-    "WebAssembly", "WebSocket", "Worker", "WritableStream", "__dirname", "__filename", "alert", "atob", "btoa",
-    "clearImmediate", "clearInterval", "clearTimeout", "confirm", "console", "crypto", "decodeURI",
-    "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "eval", "exports", "fetch", "gc", "global",
-    "globalThis", "module", "navigator", "performance", "process", "prompt", "queueMicrotask", "reportError",
-    "require", "self", "setImmediate", "setInterval", "setTimeout", "unescape",
+fn is_function(e: &Expression) -> bool {
+    matches!(e.get_inner_expression(), Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_))
+}
+
+/// Globals of the language itself, which this compiler doesn't have, or only as part of another name.
+const LANGUAGE: &[&str] = &[
+    "AggregateError", "AsyncDisposableStack", "Atomics", "BigInt", "BigInt64Array", "BigUint64Array", "DataView", "Date", "DisposableStack",
+    "FinalizationRegistry", "Float16Array", "Function", "Intl", "Iterator", "JSON", "Math", "Object", "Promise", "Reflect", "SharedArrayBuffer",
+    "SuppressedError", "WeakMap", "WeakRef", "WeakSet", "escape", "eval", "globalThis", "unescape",
 ];
+/// Those that other hosts have. A program can ask whether they are there.
+const HOST: &[&str] = &[
+    "AbortController", "AbortSignal", "Blob", "BroadcastChannel", "Buffer", "Bun", "CompressionStream", "CryptoKey", "CustomEvent", "DOMException",
+    "DecompressionStream", "Deno", "Event", "EventTarget", "File", "FormData", "HTMLRewriter", "Headers", "MessageChannel", "MessageEvent", "MessagePort",
+    "ReadableStream", "Request", "Response", "TextDecoder", "TextEncoder", "TransformStream", "URL", "URLPattern", "URLSearchParams", "WebAssembly", "WebSocket",
+    "Worker", "WritableStream", "__dirname", "__filename", "alert", "atob", "btoa", "clearImmediate", "clearInterval", "clearTimeout", "confirm", "console",
+    "crypto", "exports", "fetch", "gc", "global", "module", "navigator", "performance", "process", "prompt", "queueMicrotask", "reportError", "require", "self",
+    "setImmediate", "setInterval", "setTimeout",
+];
+/// Any other undeclared name is an error the program itself would raise.
+pub(super) fn is_standard(name: &str) -> bool {
+    LANGUAGE.contains(&name) || HOST.contains(&name)
+}
+/// Objects that hold functions which programs can call, though they can't have the object itself.
+const HOLDERS: &[&str] = &["JSON", "Math", "console", "globalThis", "performance"];
 
 /// The variable that is assigned to, if it's one.
 pub(crate) fn plain<'b>(t: &'b AssignmentTarget) -> Option<&'b str> {
@@ -136,14 +214,27 @@ impl<'a> Front<'a> {
     pub(crate) fn symbol(&self, i: &IdentifierReference) -> Option<SymbolId> {
         self.scoping.get_reference(i.reference_id.get()?).symbol_id()
     }
-    /// An expression evaluated for its kind only: an unknown global is `undefined` rather than an error.
+    /// An expression evaluated for its kind only: a global that isn't there is `undefined` rather than an error.
     pub(crate) fn operand(&mut self, e: &'a Expression<'a>) -> V {
         match e.get_inner_expression() {
-            Expression::Identifier(i) if self.symbol(i).is_none() && !STANDARD.contains(&i.name.as_str()) => {
-                self.free(&i.name, i.span).unwrap_or_else(|| self.undef())
-            }
+            _ if self.is_arguments(e) => self.read(Var::Args),
+            Expression::Identifier(i) if self.symbol(i).is_none() => self.global(&i.name, i.span),
+            Expression::StaticMemberExpression(m) if self.is_global_this(&m.object) => self.global(&m.property.name, m.span),
             _ => self.expr(e),
         }
+    }
+    /// A global for its kind only.
+    fn global(&mut self, name: &str, span: Span) -> V {
+        match self.free(name, span) {
+            Some(v) => v,
+            // This is of the same kind.
+            None if HOLDERS.contains(&name) => self.emit(Op::Null, &[], span.start),
+            None if LANGUAGE.contains(&name) => self.unsupported(span, &format!("the global `{name}`")),
+            None => self.undef(),
+        }
+    }
+    pub(super) fn is_global_this(&self, e: &Expression<'a>) -> bool {
+        matches!(e.get_inner_expression(), Expression::Identifier(i) if i.name == "globalThis" && self.symbol(i).is_none())
     }
     /// A name that isn't declared in the program.
     fn free(&mut self, name: &str, span: Span) -> Option<V> {
@@ -152,14 +243,17 @@ impl<'a> Front<'a> {
             "undefined" => self.undef(),
             "NaN" => self.number(f64::NAN),
             "Infinity" => self.number(f64::INFINITY),
+            "console" if self.console.is_some() => self.emit(Op::GetGlobal(self.console.unwrap()), &[], pos),
             _ => {
-                // Only the library itself is compiled while there is none.
-                let hidden = name.strip_prefix("$$").filter(|_| self.p.library.is_empty()).map(|n| format!("%{n}"));
-                if hidden.as_deref() == Some("%leaving") {
+                let hidden = self.hidden(name, span);
+                if hidden == Some("leaving") {
                     return Some(self.cx.leaving.unwrap_or_else(|| self.undef()));
                 }
-                if let Some(b) = Bi::find(hidden.as_deref().unwrap_or(name)) {
+                if let Some(b) = hidden.and_then(|n| Bi::find(&format!("%{n}"))).or_else(|| Bi::find(hidden.unwrap_or(name))) {
                     return Some(self.emit(Op::Builtin(b), &[], pos));
+                }
+                if let Some(s) = self.given(name) {
+                    return Some(self.load_sym(s, span));
                 }
                 let a = self.p.atoms.find(name)?;
                 let g = *self.global_props.get(&a)?;
@@ -186,6 +280,9 @@ impl<'a> Front<'a> {
         let body = Body::Block(&f.body.as_ref().unwrap().statements);
         let own = own.map(|i| i.symbol_id());
         let (id, caps) = self.function(label, kind, steps, scope, Some(&f.params), body, own, class, &[], f.span);
+        if kind == FnKind::Plain && steps == Steps::One && self.p.fns[id as usize].insts.iter().any(|i| i.op == Op::This) {
+            self.maker(id, f);
+        }
         self.emit(Op::Closure(id), &caps, f.span.start)
     }
     fn arrow(&mut self, f: &'a ArrowFunctionExpression<'a>, name: Option<&str>) -> V {
@@ -202,7 +299,21 @@ impl<'a> Front<'a> {
     // ----- properties -----
     /// May reading this property twice give two things?
     pub(super) fn is_special(&self, name: Atom) -> bool {
+        self.p.proxies || self.has_accessor(name)
+    }
+    /// May something have a getter or a setter of this name?
+    pub(super) fn has_accessor(&self, name: Atom) -> bool {
         self.any_accessor || self.accessors.contains(&name)
+    }
+    /// Was this object made right here, so that it's no proxy?
+    fn is_own(&self, o: V) -> bool {
+        let f = &self.cx.f;
+        match f.op(o) {
+            Op::NewObj(_) | Op::Made | Op::ObjRest(_) => true,
+            Op::This => matches!(f.kind, FnKind::Ctor | FnKind::DerivedCtor),
+            Op::Refine(_) | Op::Copy => self.is_own(f.args(o)[0]),
+            _ => false,
+        }
     }
     pub(crate) fn get(&mut self, o: V, name: Atom, pos: u32) -> V {
         if self.p.atoms.is_index(name) {
@@ -215,18 +326,18 @@ impl<'a> Front<'a> {
             return v;
         }
         let v = self.emit(Op::GetProp(name), &[o], pos);
-        if self.is_special(name) {
+        if self.is_special(name) && (self.has_accessor(name) || !self.is_own(o)) {
             self.forget(None);
         } else {
             self.cx.now.insert(key, v);
             self.cx.came_by.insert(v, Path::Mem(key));
-            self.cx.read_from.insert(v, (o, name));
         }
+        self.cx.read_from.insert(v, (o, name));
         v
     }
     pub(crate) fn set(&mut self, o: V, name: Atom, v: V, pos: u32) {
         self.emit(Op::SetProp(name), &[o, v], pos);
-        if self.is_special(name) {
+        if self.is_special(name) && (self.has_accessor(name) || !self.is_own(o)) {
             self.forget(None);
         } else {
             self.forget(Some(name));
@@ -254,21 +365,25 @@ impl<'a> Front<'a> {
                 Some(s) => self.load_sym(s, i.span),
                 None => match self.free(&i.name, i.span) {
                     Some(v) => v,
-                    None if STANDARD.contains(&i.name.as_str()) => self.unsupported(i.span, &format!("the global `{}`", i.name)),
+                    None if self.is_arguments(e) => self.arguments_as_value(i.span),
+                    None if is_standard(&i.name) => self.unsupported(i.span, &format!("the global `{}`", i.name)),
                     None => {
                         let a = self.p.atoms.str(&i.name);
                         self.emit(Op::NoName(a), &[], pos)
                     }
                 },
             },
-            // No plain function is called with `new`.
             Expression::NewTarget(n) => match self.cx.f.kind {
                 FnKind::Arrow => self.unsupported(n.span, "`new.target` in an arrow function"),
                 FnKind::Ctor | FnKind::DerivedCtor if !self.cx.in_field => {
                     let this = self.read(Var::This);
                     self.ask("%class", &[this], pos)
                 }
-                _ => self.undef(),
+                // It isn't if the function is ever called with `new`, which is refused then.
+                _ => {
+                    self.cx.f.target = true;
+                    self.undef()
+                }
             },
             Expression::ThisExpression(_) => {
                 let v = self.read(Var::This);
@@ -318,21 +433,31 @@ impl<'a> Front<'a> {
             Expression::ArrayExpression(a) => self.array(a),
             Expression::ObjectExpression(o) => self.object(o, &[]),
             Expression::UnaryExpression(u) => self.unary(u),
-            Expression::BinaryExpression(b) => self.compare(b).0,
+            Expression::BinaryExpression(b) => {
+                let (c, yes, no) = self.compare(b);
+                self.proves(c, &yes, &no);
+                c
+            }
             Expression::LogicalExpression(l) => {
                 let (out, end, other) = (self.temp(), self.block(), self.block());
                 let v = self.expr(&l.left);
                 let keep = self.block();
                 match l.operator {
-                    LogicalOperator::And => {
-                        // The left side is tested as a condition when it is one, so it can teach the right side.
-                        self.branch(v, other, keep, vec![(v, Rk::Truthy, None)], vec![(v, Rk::Falsy, None)], pos);
+                    // The left side can teach the right side.
+                    LogicalOperator::And | LogicalOperator::Or => {
+                        let p = self.proof(v);
+                        let (yes, no) = if l.operator == LogicalOperator::And { (other, keep) } else { (keep, other) };
+                        self.branch(v, yes, no, p.yes, p.no, pos);
                     }
-                    LogicalOperator::Or => self.branch(v, keep, other, vec![(v, Rk::Truthy, None)], vec![(v, Rk::Falsy, None)], pos),
                     LogicalOperator::Coalesce => self.nullish(v, other, keep, pos),
                 }
                 self.start(keep);
-                let kept = self.cx.came_by.get(&v).copied().and_then(|p| self.current(p)).unwrap_or(v);
+                let kept = match (self.cx.came_by.get(&v).copied().and_then(|p| self.current(p)), l.operator) {
+                    (Some(v), _) => v,
+                    (None, LogicalOperator::And) => self.emit(Op::Refine(Rk::Falsy), &[v], pos),
+                    (None, LogicalOperator::Or) => self.emit(Op::Refine(Rk::Truthy), &[v], pos),
+                    _ => v,
+                };
                 self.write(out, kept);
                 self.jump(end);
                 self.start(other);
@@ -377,7 +502,10 @@ impl<'a> Front<'a> {
             }
             Expression::CallExpression(c) => self.call(c),
             Expression::NewExpression(n) => {
-                let f = self.expr(&n.callee);
+                let f = match self.class_of_texts(&n.callee) {
+                    Some(f) => f,
+                    None => self.expr(&n.callee),
+                };
                 let mut a = vec![f];
                 let spread = self.arguments(&n.arguments, &mut a, pos);
                 if !spread {
@@ -385,7 +513,7 @@ impl<'a> Front<'a> {
                 }
                 let v = self.emit(if spread { Op::NewSpread } else { Op::New }, &a, pos);
                 self.forget(None);
-                v
+                self.tell(v, said::said(&n.callee))
             }
             Expression::AssignmentExpression(a) => self.assignment(a),
             Expression::UpdateExpression(u) => {
@@ -399,10 +527,9 @@ impl<'a> Front<'a> {
             }
             Expression::AwaitExpression(a) => {
                 let v = self.expr(&a.argument);
-                let v = self.emit(Op::Await, &[v], pos);
-                self.forget(None);
-                v
+                self.wait_for(v, pos)
             }
+            Expression::TaggedTemplateExpression(t) => self.tagged(t),
             Expression::YieldExpression(y) => {
                 let v = match &y.argument {
                     Some(e) => self.expr(e),
@@ -413,7 +540,6 @@ impl<'a> Front<'a> {
             _ => {
                 let what = match e {
                     Expression::BigIntLiteral(_) => "a BigInt",
-                    Expression::TaggedTemplateExpression(_) => "a tagged template",
                     Expression::ImportExpression(_) => "`import()`",
                     Expression::ImportMeta(_) => "`import.meta`",
                     _ => "this expression",
@@ -482,7 +608,7 @@ impl<'a> Front<'a> {
         for e in &a.elements[split..] {
             match e {
                 ArrayExpressionElement::SpreadElement(s) => {
-                    let v = self.expr(&s.argument);
+                    let v = self.items(&s.argument);
                     let v = self.over(v, s.span.start);
                     let v = self.emit(Op::ArrSpread, &[arr, v], s.span.start);
                     self.tell(v, said::iterated(&s.argument));
@@ -516,23 +642,63 @@ impl<'a> Front<'a> {
         self.key(k, computed)
     }
     /// An object literal, and then everything in some other objects as well.
+    /// An object without properties that inherits from this, or from nothing if it's `null`. What isn't an object
+    /// doesn't count.
+    fn child_of(&mut self, e: &'a Expression<'a>, pos: u32) -> V {
+        let x = self.expr(e);
+        if let Op::Null = self.cx.f.op(x) {
+            return self.ask("Object.create", &[x], pos);
+        }
+        let (end, out) = (self.block(), self.temp());
+        for (kind, k) in [("object", ty::OBJ | ty::NULL), ("function", ty::OBJ)] {
+            let (t, f) = (self.block(), self.block());
+            let (is, text) = (self.emit(Op::Un(UnOp::TypeOf), &[x], pos), self.p.atoms.str(kind));
+            let text = self.emit(Op::Str(text), &[], pos);
+            let is = self.emit(Op::Bin(BinOp::SEq), &[is, text], pos);
+            self.branch(is, t, f, vec![], vec![], pos);
+            self.start(t);
+            let y = self.emit(Op::Refine(Rk::Is(k)), &[x], pos);
+            let y = self.emit(Op::Refine(if kind == "object" { Rk::Object } else { Rk::Callable }), &[y], pos);
+            let y = self.ask("Object.create", &[y], pos);
+            self.write(out, y);
+            self.jump(end);
+            self.start(f);
+        }
+        let y = self.emit(Op::NewObj([].into()), &[], pos);
+        self.write(out, y);
+        self.jump(end);
+        self.start(end);
+        self.read(out)
+    }
     pub(super) fn object(&mut self, o: &'a ObjectExpression<'a>, more: &'a [Argument<'a>]) -> V {
         let pos = o.span.start;
         let (mut names, mut values): (Vec<Atom>, Vec<V>) = (vec![], vec![]);
         let mut obj: Option<V> = None;
         let mut parts = vec![];
-        // `__proto__: null` says what the object inherits from: nothing.
-        let above = o.properties.iter().find_map(|p| if let ObjectPropertyKind::ObjectProperty(p) = p { names_parent(p).then_some(p) } else { None });
-        if let Some(p) = above {
-            if !matches!(p.value.get_inner_expression(), Expression::NullLiteral(_)) {
-                return self.unsupported(p.span, "`__proto__` in an object literal");
-            }
+        let null = |p: &ObjectProperty| matches!(p.value.get_inner_expression(), Expression::NullLiteral(_));
+        if o.properties.iter().any(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p) if names_parent(p) && null(p))) {
             let null = self.emit(Op::Null, &[], pos);
             obj = Some(self.ask("Object.create", &[null], pos));
         }
+        let (mut special, mut child) = (false, obj.is_some());
         for p in &o.properties {
+            special |= matches!(p, ObjectPropertyKind::ObjectProperty(p) if p.kind != PropertyKind::Init);
             let p = match p {
-                ObjectPropertyKind::ObjectProperty(p) if names_parent(p) => continue,
+                ObjectPropertyKind::ObjectProperty(p) if names_parent(p) && null(p) => continue,
+                // It says what the object inherits from. Another one has what came before.
+                ObjectPropertyKind::ObjectProperty(p) if names_parent(p) => {
+                    if special {
+                        return self.unsupported(p.span, "`__proto__` in an object literal after a getter or a setter");
+                    }
+                    let before = if names.is_empty() { obj } else { Some(self.emit(Op::NewObj(std::mem::take(&mut names).into()), &std::mem::take(&mut values), pos)) };
+                    let new = self.child_of(&p.value, pos);
+                    if let Some(v) = before {
+                        self.emit(Op::CopyProps, &[new, v], pos);
+                        self.forget(None);
+                    }
+                    (obj, child) = (Some(new), true);
+                    continue;
+                }
                 ObjectPropertyKind::ObjectProperty(p) => p,
                 ObjectPropertyKind::SpreadProperty(s) => {
                     let v = self.expr(&s.argument);
@@ -543,8 +709,8 @@ impl<'a> Front<'a> {
                     continue;
                 }
             };
-            let key = self.key(&p.key, p.computed);
-            let label = key.ok().map(|a| self.p.atoms.get(a));
+            let key = self.fixed_key(&p.key, p.computed);
+            let label = key.ok().map(|a| self.p.atoms.label(a));
             let v = match p.value.get_inner_expression() {
                 Expression::FunctionExpression(f) if p.method || p.kind != PropertyKind::Init => self.function_kind(f, label.as_deref(), FnKind::Method, None),
                 _ => self.named(&p.value, label.as_deref()),
@@ -593,7 +759,7 @@ impl<'a> Front<'a> {
             self.forget(None);
         }
         match obj {
-            Some(o) if above.is_some() => o,
+            Some(o) if child => o,
             Some(o) => {
                 parts.insert(0, o);
                 self.emit(Op::Made, &parts, pos)
@@ -631,13 +797,17 @@ impl<'a> Front<'a> {
             }
         }
     }
-    fn member_expr(&mut self, m: &'a MemberExpression<'a>) -> (V, V) {
+    pub(super) fn member_expr(&mut self, m: &'a MemberExpression<'a>) -> (V, V) {
         let pos = m.span().start;
+        if let Some(v) = self.of_arguments(m).or_else(|| self.of_prototype(m)) {
+            return (v, v);
+        }
         match m {
             MemberExpression::StaticMemberExpression(m) => {
                 if let Expression::Identifier(i) = m.object.get_inner_expression() {
                     if self.symbol(i).is_none() {
-                        if let Some(v) = self.namespace(&i.name, &m.property.name, m.span) {
+                        let object = self.hidden(&i.name, i.span).unwrap_or(&i.name);
+                        if let Some(v) = self.namespace(object, &m.property.name, m.span) {
                             return (v, v);
                         }
                     }
@@ -659,7 +829,12 @@ impl<'a> Front<'a> {
                 (self.get(o, a, m.property.span.start), o)
             }
             MemberExpression::ComputedMemberExpression(m) => {
-                if let (Expression::Super(_), Some(Ok(a))) = (&m.object, self.literal_key(&m.expression)) {
+                if matches!(m.object, Expression::Super(_)) {
+                    let a = self.literal_key(&m.expression).map_or_else(|| self.held_symbol(&m.expression), |k| k.ok());
+                    let Some(a) = a else {
+                        let v = self.unsupported(m.span, "`super[…]` with a name that isn't written there");
+                        return (v, v);
+                    };
                     return self.super_get(a, m.span);
                 }
                 let mut o = self.chain_part(&m.object);
@@ -697,7 +872,7 @@ impl<'a> Front<'a> {
         let this = self.read(Var::This);
         (self.emit(Op::SuperGet(a), &[this], span.start), this)
     }
-    fn literal_key(&mut self, e: &Expression) -> Option<Result<Atom, V>> {
+    pub(super) fn literal_key(&mut self, e: &Expression) -> Option<Result<Atom, V>> {
         if let Some(a) = self.symbol_key(e) {
             return Some(Ok(a));
         }
@@ -709,13 +884,6 @@ impl<'a> Front<'a> {
         }
         Some(Ok(self.p.atoms.add(b)))
     }
-    /// The name that `Symbol.iterator` is, as the key of a property. There are no other symbols yet.
-    pub(super) fn symbol_key(&self, e: &Expression) -> Option<Atom> {
-        let Expression::StaticMemberExpression(m) = e.get_inner_expression() else { return None };
-        let Expression::Identifier(i) = &m.object else { return None };
-        let is = i.name == "Symbol" && m.property.name == "iterator" && !m.optional && self.symbol(i).is_none();
-        self.p.iterator.filter(|_| is)
-    }
     /// What a loop or the like goes over. An object of the program can have a method that says so.
     pub(crate) fn over(&mut self, v: V, pos: u32) -> V {
         if self.p.iterator.is_some() { self.ask("%iterable", &[v], pos) } else { v }
@@ -723,26 +891,39 @@ impl<'a> Front<'a> {
     /// The same for the first argument of a built-in function that goes over it.
     fn over_first(&mut self, f: V, a: &mut [V], pos: u32) {
         let Op::Builtin(b) = *self.cx.f.op(f) else { return };
-        if let (Some(x), true) = (a.first_mut(), matches!(b.name(), "Map" | "Set" | "Object.fromEntries") || b.typed().is_some()) {
+        if let (Some(x), true) = (a.first_mut(), matches!(b.name(), "Map" | "Set" | "WeakMap" | "WeakSet" | "Object.fromEntries") || b.typed().is_some()) {
             *x = self.over(*x, pos);
         }
     }
     /// `Math.PI`, `globalThis.x` and the like.
-    fn namespace(&mut self, object: &str, name: &str, span: Span) -> Option<V> {
+    pub(crate) fn namespace(&mut self, object: &str, name: &str, span: Span) -> Option<V> {
         if object == "globalThis" {
             let a = self.p.atoms.str(name);
             if let Some(&g) = self.global_props.get(&a) {
                 return Some(self.emit(Op::GetGlobal(g), &[], span.start));
             }
-            return Some(self.free(name, span).unwrap_or_else(|| self.undef()));
+            return Some(match self.free(name, span) {
+                Some(v) => v,
+                None if LANGUAGE.contains(&name) || HOLDERS.contains(&name) => self.unsupported(span, &format!("the global `{name}`")),
+                None => self.undef(),
+            });
+        }
+        if object == "console" && self.console.is_some() {
+            return None;
         }
         if let Some(b) = Bi::find(&format!("{object}.{name}")) {
             return Some(self.emit(Op::Builtin(b), &[], span.start));
         }
+        if let Some(any) = self.given("$$any").filter(|_| (object, name) == ("Promise", "any")) {
+            return Some(self.load_sym(any, span));
+        }
+        if let Some(a) = self.known_symbol(name).filter(|_| object == "Symbol") {
+            return Some(self.emit(Op::Sym(a), &[], span.start));
+        }
         let n = match (object, name) {
             _ if let Some(n) = constant_of(object, name) => n,
             // Every function has these.
-            (_, "name" | "length" | "call" | "apply" | "bind" | "toString") if Bi::find(object).is_some() => return None,
+            _ if Bi::find(object).is_some() && (matches!(name, "name" | "length") || ibex4_abi::has_method("Function", |n| n == name)) => return None,
             _ if Bi::of_class(object, name).is_some() => return None,
             _ if Bi::find(object).is_some() || matches!(object, "Math" | "JSON" | "Object" | "console" | "performance") => {
                 return Some(self.unsupported(span, &format!("`{object}.{name}`")));
@@ -796,19 +977,10 @@ impl<'a> Front<'a> {
         if let Expression::Super(_) = &c.callee {
             return self.super_call(c);
         }
-        if let Some(v) = self.filled(c).or_else(|| self.assigned(c)).or_else(|| self.over_entries(c)) {
+        if let Some(v) = self.array_test(c).or_else(|| self.symbol_call(c)).or_else(|| self.written_call(c)).or_else(|| self.missing_part(c)).or_else(|| self.date_call(c)).or_else(|| self.filled(c)).or_else(|| self.assigned(c)).or_else(|| self.over_entries(c)).or_else(|| self.apply_arguments(c)).or_else(|| self.method_of_arguments(c)) {
             return v;
         }
-        let (mut f, this) = match c.callee.get_inner_expression() {
-            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) | Expression::PrivateFieldExpression(_) => {
-                let (f, o) = self.member(c.callee.get_inner_expression());
-                (f, o)
-            }
-            _ => {
-                let f = self.chain_part(&c.callee);
-                (f, self.undef())
-            }
-        };
+        let (mut f, this) = self.callee(&c.callee, c.span);
         if c.optional {
             f = self.chain_test(f, pos);
         }
@@ -824,16 +996,36 @@ impl<'a> Front<'a> {
         self.forget(None);
         self.tell(v, said(&c.callee))
     }
+    /// What's called, and what it's called on.
+    pub(super) fn callee(&mut self, e: &'a Expression<'a>, span: Span) -> (V, V) {
+        match e.get_inner_expression() {
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) | Expression::PrivateFieldExpression(_) => {
+                let m = e.get_inner_expression().to_member_expression();
+                let (f, o) = self.member_expr(m);
+                let this = match m.object() {
+                    o if self.is_arguments(o) => self.unsupported(span, "calling an element of `arguments`"),
+                    _ => o,
+                };
+                (f, this)
+            }
+            _ => {
+                let f = self.chain_part(e);
+                (f, self.undef())
+            }
+        }
+    }
     /// The arguments of a call. If one of them is spread, it and those after it go into an array, which then comes last.
     pub(crate) fn arguments(&mut self, args: &'a [Argument<'a>], a: &mut Vec<V>, pos: u32) -> bool {
         let first = args.iter().position(|x| x.is_spread()).unwrap_or(args.len());
-        for x in &args[..first] {
-            a.push(self.expr(x.to_expression()));
+        let lists = a.first().is_some_and(|&f| matches!(self.cx.f.op(f), Op::Builtin(b) if b.name() == "Array.from"));
+        for (i, x) in args[..first].iter().enumerate() {
+            let x = x.to_expression();
+            a.push(if lists && i == 0 { self.items(x) } else { self.expr(x) });
         }
         match &args[first..] {
             [] => return false,
             [Argument::SpreadElement(s)] => {
-                let v = self.expr(&s.argument);
+                let v = self.items(&s.argument);
                 let v = self.over(v, pos);
                 let v = self.emit(Op::Items, &[v], pos);
                 a.push(self.tell(v, said(&s.argument)));
@@ -843,7 +1035,7 @@ impl<'a> Front<'a> {
                 let arr = self.emit(Op::NewArr, &[], pos);
                 for x in more {
                     if let Argument::SpreadElement(s) = x {
-                        let v = self.expr(&s.argument);
+                        let v = self.items(&s.argument);
                         let v = self.over(v, pos);
                         self.emit(Op::ArrSpread, &[arr, v], pos);
                         self.forget(None);

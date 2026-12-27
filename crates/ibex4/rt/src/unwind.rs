@@ -335,6 +335,10 @@ extern "C" fn poll(vm: Vm) {
 
 /// Runs compiled code at a position, and gives its result or the exception it raised.
 pub fn run(vm: Vm, code: u32, env: R, this: V, args: &[V]) -> Res<V> {
+    #[cfg(debug_assertions)]
+    if let n @ 1.. = vm.w(at::QUIET) {
+        crate::sys::die_about("the compiler thought that this function of the runtime runs none of the program: ", crate::NAMES[n as usize - 1]);
+    }
     // The exception machinery starts from where compiled code last called the runtime. Calling back changes that.
     let (sp, lr) = (vm.d(at::JS_SP), vm.d(at::JS_LR));
     let code = vm.s().p.code.wrapping_add(code as usize);
@@ -357,6 +361,7 @@ pub fn run(vm: Vm, code: u32, env: R, this: V, args: &[V]) -> Res<V> {
 pub fn unwind(vm: Vm) -> ! {
     // A function that failed for lack of stack hasn't looked at this, and nobody else may.
     vm.set_w(at::MAY, 0);
+    vm.set_w(at::QUIET, 0);
     let p: &Program = vm.s().p;
     let (mut sp, mut pc) = (vm.d(at::JS_SP), vm.d(at::JS_LR));
     let (frames, handlers) = unsafe { (core::slice::from_raw_parts(p.frames, p.nframes as usize), core::slice::from_raw_parts(p.handlers, p.nhandlers as usize)) };

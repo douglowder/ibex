@@ -1,7 +1,7 @@
 //! Regular expressions as machine code. Each pattern that the program is known to use gets a function that looks for a
-//! match in text with one byte per character. When something doesn't match, it jumps to the last place that has
-//! another way to go on, and what that place needs to know is in variables. A pattern that would need a stack of such
-//! places is left to the runtime's matcher, and so is text with characters that take two bytes.
+//! match in text with one byte per character, and one for two bytes. When something doesn't match, it jumps to the last
+//! place that has another way to go on, and what that place needs to know is in variables. A pattern that would need a
+//! stack of such places is left to the runtime's matcher.
 //!
 //! @ref LLP 0038#7-the-compiler — native code is the whole program, patterns included
 
@@ -10,13 +10,15 @@ use crate::ir::*;
 use crate::rtsig::Rt;
 use ibex4_abi as abi;
 use ibex4_regex::tree::{LINE, Next, Node, WORD, around, first, follow, parse, starts};
-use ibex4_regex::{Flags, Scan, Set};
+use ibex4_regex::{Flags, Scan, Set, Wide};
 
 /// The first variable is the position. Then come the places where each group starts and ends, except for the whole
 /// match, and what choices have to remember.
 const POS: usize = 0;
 /// More variables than this are too many.
 const MOST: usize = 64;
+/// The last character, since pairs of them count as two.
+const LAST: i64 = 0xFFFF;
 
 /// The pattern needs a stack.
 struct Stack;
@@ -26,6 +28,8 @@ struct Gen<'a> {
     im: &'a mut Image,
     f: Func,
     cur: B,
+    /// Each character of the text takes two bytes.
+    wide: bool,
     /// Where the first character of the text is, and how many there are.
     text: V,
     len: V,
@@ -54,7 +58,10 @@ fn needs(n: &Node) -> usize {
 
 /// The function for a pattern: takes a string that isn't a rope, and where to start. If there's a match, it leaves
 /// where that and its groups start and end where `Rt::regex_spots` does. Also says how many groups there are.
-pub fn compile(im: &mut Image, source: &str, flags: Flags) -> Option<(Func, usize)> {
+pub fn compile(im: &mut Image, source: &str, flags: Flags, wide: bool) -> Option<(Func, usize)> {
+    if wide && flags.points() {
+        return None;
+    }
     let units: Vec<u16> = source.encode_utf16().collect();
     let (tree, groups, _) = parse(&units, flags).ok()?;
     let places = 1 + 2 * (groups - 1);
@@ -72,7 +79,7 @@ pub fn compile(im: &mut Image, source: &str, flags: Flags) -> Option<(Func, usiz
     let len = f.push(0, Op::Ld(Mt::W, abi::STR_LEN as i32, Alias::Frozen), &[p], Rep::I32, 0);
     let none = [-1, 0].map(|n| f.push(0, Op::I(n), &[], Rep::I32, 0));
     [at, len].iter().for_each(|&v| { f.range.insert(v, (0, abi::MAX_LEN as i64)); });
-    let mut g = Gen { im, f, cur: 0, text, len, vars: vec![none[1]; n], used: places, none, fail: 0, seen: vec![false; places] };
+    let mut g = Gen { im, f, cur: 0, wide, text, len, vars: vec![none[1]; n], used: places, none, fail: 0, seen: vec![false; places] };
     g.unset();
     (g.vars[POS], g.seen[POS]) = (at, true);
     g.search(&tree, flags.sticky || starts(&tree), s, groups).ok()?;
@@ -161,24 +168,65 @@ impl Gen<'_> {
     // ----- characters -----
     /// The character at a position, or 0 where the text ends.
     fn char(&mut self, at: V) -> V {
-        let c = self.e(Op::LdX(Mt::U8, Alias::Frozen), &[self.text, at], Rep::I32);
-        self.f.range.insert(c, (0, 255));
+        self.char_of(self.text, at)
+    }
+    fn char_of(&mut self, p: V, at: V) -> V {
+        let (m, last) = if self.wide { (Mt::U16, LAST) } else { (Mt::U8, 255) };
+        let c = self.e(Op::LdX(m, Alias::Frozen), &[p, at], Rep::I32);
+        self.f.range.insert(c, (0, last));
         c
+    }
+    /// Does a set have all characters that take two bytes?
+    fn every(&self, s: &Set) -> bool {
+        self.wide && s.high.first().is_some_and(|r| r.0 == 256 && r.1 as i64 >= LAST)
+    }
+    /// Characters of a set that `member` doesn't know, because it has some of those, but not all.
+    fn rest(&self, s: &Set) -> Vec<(i64, i64)> {
+        let some = self.wide && !self.every(s);
+        s.high.iter().filter(|r| some && r.0 as i64 <= LAST).map(|r| (r.0 as i64, LAST.min(r.1 as i64))).collect()
+    }
+    /// Is it one of those?
+    fn far(&mut self, c: V, s: &Set, rest: &[(i64, i64)]) -> V {
+        if rest.len() > 3 {
+            let rows = self.rows(s);
+            return self.e(Op::CallRt(Rt::regex_far), &[rows, c], Rep::Bool);
+        }
+        let all: Vec<V> = rest
+            .iter()
+            .map(|&(a, b)| {
+                let x = self.add(c, -a);
+                self.is(Cc::Ls, x, b - a)
+            })
+            .collect();
+        all.into_iter().reduce(|x, y| self.e(Op::A(Alu::Or), &[x, y], Rep::Bool)).unwrap()
+    }
+    /// What the runtime needs to look for a set.
+    fn rows(&mut self, s: &Set) -> V {
+        let rows = if self.wide { Wide::bytes(s) } else { Scan::new(s).bytes() };
+        let at = self.im.raw(rows);
+        self.e(Op::I(at as i64), &[], Rep::Ref)
     }
     /// Is a character in a set? The answer for 0 is always no.
     fn member(&mut self, c: V, s: &Set) -> V {
         let mut all: Vec<(i64, i64)> = vec![];
+        let last = if self.wide { LAST } else { 255 };
         for x in (1..256).filter(|&x| s.has(x as u32)) {
             match all.last_mut() {
                 Some(r) if r.1 + 1 == x => r.1 = x,
                 _ => all.push((x, x)),
             }
         }
+        let every = self.every(s);
+        match all.last_mut() {
+            Some(r) if every && r.1 == 255 => r.1 = LAST,
+            _ if every => all.push((256, LAST)),
+            _ => {}
+        }
         match all[..] {
             [] => self.e(Op::I(0), &[], Rep::Bool),
             [(a, b)] if a == b => self.is(Cc::Eq, c, a),
-            [(1, 255)] => self.is(Cc::Ne, c, 0),
-            [(a, 255)] => self.is(Cc::Ge, c, a),
+            [(1, b)] if b == last => self.is(Cc::Ne, c, 0),
+            [(a, b)] if b == last => self.is(Cc::Ge, c, a),
             [(a, b)] => {
                 let x = self.add(c, -a);
                 self.is(Cc::Ls, x, b - a)
@@ -189,7 +237,7 @@ impl Gen<'_> {
                 self.is(Cc::Eq, x, a | b)
             }
             // All but one.
-            [(1, a), (b, 255)] if a + 2 == b => {
+            [(1, a), (b, z)] if a + 2 == b && z == last => {
                 let (x, y) = (self.is(Cc::Ne, c, a + 1), self.is(Cc::Ne, c, 0));
                 self.both(x, y)
             }
@@ -197,6 +245,13 @@ impl Gen<'_> {
                 let (at, bit) = self.im.class(s.low);
                 let r = self.e(Op::I(at as i64), &[], Rep::Ref);
                 let p = self.e(Op::PtrOf, &[r], Rep::Ptr);
+                let mut c = c;
+                if self.wide {
+                    // The table ends at 255. All beyond that are like one that's in the set, or like 0.
+                    let (low, like) = (self.is(Cc::Lo, c, 256), self.k(if every { all[0].0 } else { 0 }));
+                    c = self.e(Op::Sel, &[low, c, like], Rep::I32);
+                    self.f.range.insert(c, (0, 255));
+                }
                 let x = self.e(Op::LdX(Mt::U8, Alias::Frozen), &[p, c], Rep::I32);
                 let x = self.e(Op::AK(Alu::And, bit), &[x], Rep::I32);
                 self.is(Cc::Ne, x, 0)
@@ -205,44 +260,70 @@ impl Gen<'_> {
     }
     /// Goes on if there is a character at a position and it's in the set.
     fn is_in(&mut self, s: &Set, at: V, other: B) {
-        if s.low == [u32::MAX; 8] {
+        let (rest, zero) = (self.rest(s), s.has(0));
+        if s.low == [u32::MAX; 8] && (!self.wide || self.every(s)) {
             let ok = self.cmp(Cc::Lt, at, self.len);
             return self.check(ok, other);
         }
         let c = self.char(at);
         let ok = self.member(c, s);
-        if !s.has(0) {
+        if !zero && rest.is_empty() {
             return self.check(ok, other);
         }
-        let real = |g: &mut Self| {
-            let (zero, inside) = (g.is(Cc::Eq, c, 0), g.cmp(Cc::Lt, at, g.len));
-            g.both(zero, inside)
+        let second = |g: &mut Self| {
+            if !zero {
+                let far = g.is(Cc::Hs, c, 256);
+                g.check(far, other);
+                g.f.bm(g.cur).cold = true;
+                return g.far(c, s, &rest);
+            }
+            let (none, inside) = (g.is(Cc::Eq, c, 0), g.cmp(Cc::Lt, at, g.len));
+            let real = g.both(none, inside);
+            if rest.is_empty() {
+                return real;
+            }
+            let far = g.far(c, s, &rest);
+            g.e(Op::A(Alu::Or), &[real, far], Rep::Bool)
         };
-        self.or(ok, real, other);
+        self.or(ok, second, other);
+    }
+    /// Does a line end with this character?
+    fn is_line(&mut self, c: V) -> V {
+        let s = Set::of(&LINE);
+        let (x, rest) = (self.member(c, &s), self.rest(&s));
+        if rest.is_empty() {
+            return x;
+        }
+        let y = self.far(c, &s, &rest);
+        self.e(Op::A(Alu::Or), &[x, y], Rep::Bool)
     }
     /// Several characters in a row, none of them 0.
     fn chars(&mut self, all: &[u32]) {
-        for part in all.chunks(8) {
-            if part.iter().any(|&c| c > 255) {
+        let each = if self.wide { 16 } else { 8 };
+        for part in all.chunks(64 / each) {
+            if part.iter().any(|&c| c >> each != 0) {
                 let no = self.e(Op::I(0), &[], Rep::Bool);
                 return self.check(no, self.fail);
             }
             let (at, n) = (self.vars[POS], part.len());
-            let i = self.e(Op::Conv(Conv::Zext), &[at], Rep::I64);
-            let p = self.e(Op::A(Alu::Add), &[self.text, i], Rep::Ptr);
-            let (m, size) = match n {
-                1 => (Mt::U8, 1),
-                2 => (Mt::U16, 2),
-                3 | 4 => (Mt::W, 4),
-                _ => (Mt::D, 8),
-            };
-            let rep = if size == 8 { Rep::I64 } else { Rep::I32 };
-            let mut w = self.e(Op::Ld(m, 0, Alias::Frozen), &[p], rep);
-            if n < size {
-                w = self.e(Op::AK(Alu::And, (1i64 << (8 * n)) - 1), &[w], rep);
+            let mut i = self.e(Op::Conv(Conv::Zext), &[at], Rep::I64);
+            if self.wide {
+                i = self.e(Op::AK(Alu::Shl, 1), &[i], Rep::I64);
             }
-            let want = part.iter().rev().fold(0u64, |x, &c| x << 8 | c as u64);
-            let want = if size == 4 { want as i32 as i64 } else { want as i64 };
+            let p = self.e(Op::A(Alu::Add), &[self.text, i], Rep::Ptr);
+            let (m, size) = match n * each {
+                8 => (Mt::U8, 8),
+                16 => (Mt::U16, 16),
+                24 | 32 => (Mt::W, 32),
+                _ => (Mt::D, 64),
+            };
+            let rep = if size == 64 { Rep::I64 } else { Rep::I32 };
+            let mut w = self.e(Op::Ld(m, 0, Alias::Frozen), &[p], rep);
+            if n * each < size {
+                w = self.e(Op::AK(Alu::And, (1i64 << (n * each)) - 1), &[w], rep);
+            }
+            let want = part.iter().rev().fold(0u64, |x, &c| x << each | c as u64);
+            let want = if size == 32 { want as i32 as i64 } else { want as i64 };
             let ok = self.e(Op::CmpK(Cc::Eq, rep, want), &[w], Rep::Bool);
             self.check(ok, self.fail);
             self.vars[POS] = self.add(at, n as i64);
@@ -303,9 +384,8 @@ impl Gen<'_> {
             self.go(if i == 0 { here } else { maybe });
             self.start(next);
         }
-        let rows = self.im.raw(Scan::new(set).bytes());
-        let (rows, from) = (self.e(Op::I(rows as i64), &[], Rep::Ref), self.add(at, 4));
-        let found = self.e(Op::CallRt(Rt::regex_scan), &[rows, s, from], Rep::I32);
+        let (rows, from) = (self.rows(set), self.add(at, 4));
+        let found = self.e(Op::CallRt(if self.wide { Rt::regex_scan2 } else { Rt::regex_scan }), &[rows, s, from], Rep::I32);
         let ok = self.is(Cc::Ge, found, 0);
         self.check(ok, nothing);
         self.vars[POS] = found;
@@ -369,7 +449,7 @@ impl Gen<'_> {
                 }
                 let after = |g: &mut Self| {
                     let c = g.before(at);
-                    g.member(c, &Set::of(&LINE))
+                    g.is_line(c)
                 };
                 self.or(ok, after, self.fail);
             }
@@ -382,7 +462,7 @@ impl Gen<'_> {
                 }
                 let ahead = |g: &mut Self| {
                     let c = g.char(at);
-                    g.member(c, &Set::of(&LINE))
+                    g.is_line(c)
                 };
                 self.or(ok, ahead, self.fail);
             }
@@ -404,10 +484,8 @@ impl Gen<'_> {
     }
     /// The character before a position. At the start of the text, that's something else in front of it.
     fn before(&mut self, at: V) -> V {
-        let p = self.e(Op::AK(Alu::Add, -1), &[self.text], Rep::Ptr);
-        let c = self.e(Op::LdX(Mt::U8, Alias::Frozen), &[p, at], Rep::I32);
-        self.f.range.insert(c, (0, 255));
-        c
+        let p = self.e(Op::AK(Alu::Add, -1 - self.wide as i64), &[self.text], Rep::Ptr);
+        self.char_of(p, at)
     }
 
     /// Characters of one set, as many as there are or as few as needed.

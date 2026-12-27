@@ -77,6 +77,8 @@ struct Writer {
     key: V,
 }
 
+/// What V8 says about an object that contains itself.
+pub const CIRCULAR: &str = "Converting circular structure to JSON";
 pub fn stringify(vm: Vm, v: V, replacer: V, space: V) -> Res<V> {
     let mut gap = Vec::new();
     if !is_ref(space) {
@@ -89,7 +91,7 @@ pub fn stringify(vm: Vm, v: V, replacer: V, space: V) -> Res<V> {
     let mut only = None;
     if is_ref(replacer) && !nullish(replacer) {
         if vm.kind(replacer as R) != Kind::Arr {
-            crate::sys::unsupported("JSON.stringify with a function");
+            crate::sys::unsupported("`JSON.stringify` with a function, called as a value");
         }
         let mut names = Vec::new();
         for i in 0..array::len(vm, replacer as R) {
@@ -290,19 +292,25 @@ impl Writer {
                 out.push(b'"');
                 self.bytes(&out, at)
             }
-            t => {
+            Text::Two(s) => {
                 at = self.byte(b'"', at);
-                let mut i = 0;
-                while i < t.len() {
-                    let (c, n) = t.point(i);
-                    if c < 0x20 || c == 0x22 || c == 0x5C || n == 1 && (0xD800..0xE000).contains(&c) {
+                let mut from = 0;
+                loop {
+                    let i = text::clean2(s, from);
+                    self.wide.extend_from_slice(&s[from..i]);
+                    if i == s.len() {
+                        break;
+                    }
+                    // Only half a pair has to be written in another way.
+                    let n = Text::Two(s).point(i).1;
+                    if n == 1 {
                         out.clear();
-                        escape(c as u16, &mut out);
+                        escape(s[i], &mut out);
                         self.wide.extend(out.iter().map(|&c| c as u16));
                     } else {
-                        self.wide.extend(t.part(i, i + n).iter());
+                        self.wide.extend_from_slice(&s[i..i + n]);
                     }
-                    i += n;
+                    from = i + n;
                 }
                 self.cuts.push((at, self.wide.len()));
                 self.byte(b'"', at)
@@ -350,6 +358,12 @@ impl Writer {
             Kind::Function | Kind::Builtin | Kind::Symbol => Ok(at),
             Kind::BigInt => vm.type_error("Do not know how to serialize a BigInt"),
             Kind::Arr => self.array(r, at),
+            Kind::Standard => Ok(self.bytes(crate::standard::written(vm, r, true).as_bytes(), at)),
+            Kind::Object if object::is_text(vm, r) => {
+                let s = ops::to_str(vm, v)?;
+                self.m.now += 1;
+                self.other(abi::reference(s), at)
+            }
             _ => self.object(v, at),
         }
     }
@@ -432,8 +446,11 @@ impl Writer {
     /// Writes a table's entries as they are, unless whole numbers are among the names, which have an order of their own.
     fn table(&mut self, r: R, from: usize) -> Res<Option<usize>> {
         let vm = self.vm;
-        let (t, mut all, mut texts) = (vm.extra(r), array::Held::new(vm), !vm.s().large);
+        let (t, mut all, mut texts, some) = (vm.extra(r), array::Held::new(vm), !vm.s().large, vm.s().symbolic);
         map::each(vm, t, |e| {
+            if some && dict::symbolic(vm, e) {
+                return;
+            }
             texts &= is_ref(vm.d(e));
             all.push(vm.d(e));
             all.push(abi::int(e as i32));
@@ -567,7 +584,7 @@ impl Writer {
     fn enter(&mut self, r: R) -> Res<()> {
         for &x in &self.path {
             if x == r {
-                return self.vm.type_error("Converting circular structure to JSON");
+                return self.vm.type_error(CIRCULAR);
             }
             rarely();
         }

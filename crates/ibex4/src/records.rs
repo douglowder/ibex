@@ -64,11 +64,11 @@ fn made(a: &Infer) -> Records {
             "String#match" => t.only(STR) && a.only_regexes(x) && x.objs.list().iter().all(|&o| a.is_global(o) == Some(false)),
             _ => false,
         };
-        let (true, Some(o)) = (fine, a.site(f, v, 0)) else { return };
+        let (true, Some(o)) = (fine, a.site(f, v, Some(b), 0)) else { return };
         out.all.insert(o, 0);
         let mut names = if b.name() == "RegExp#exec" { t } else { x }.objs.list().iter().map(|&r| a.group_names(r));
         let first = names.next().flatten();
-        if let (Some(x), Some(n), true) = (a.site(f, v, 10), &first, names.all(|n| n == first)) {
+        if let (Some(x), Some(n), true) = (a.site(f, v, Some(b), 10), &first, names.all(|n| n == first)) {
             out.named.insert(x, (o, n.iter().filter(|n| n.1.len() == 1).map(|n| (n.0, n.1[0] as u32)).collect()));
         }
     });

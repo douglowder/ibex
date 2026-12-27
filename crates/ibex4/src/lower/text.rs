@@ -112,6 +112,49 @@ impl Low<'_> {
         !t.strs.any() && t.strs.list().iter().all(|&s| self.is_short(s))
     }
 
+    /// A text that can only be one of a few (`infer/texts.rs`). Everything else takes it for the name itself, of which
+    /// there's just one. So it's picked by what it's made from, or else looked up once it's made.
+    pub(super) fn few_texts(&mut self, v: V) {
+        if let Some((x, all)) = self.a.text_for(self.f, v).filter(|(x, _)| self.ty(*x).only(STR)) {
+            let mut to: Vec<(Atom, B)> = vec![];
+            let mut cases = vec![];
+            for (from, name) in all {
+                let b = match to.iter().find(|x| x.0 == name) {
+                    Some(x) => x.1,
+                    None => self.block(false),
+                };
+                if !to.iter().any(|x| x.0 == name) {
+                    to.push((name, b));
+                }
+                cases.push((Const::Str(from), b));
+            }
+            self.name_switch(x, &cases);
+            let mut arms = vec![];
+            for (name, b) in to {
+                self.start(b);
+                let x = self.known(Known::Str(name), Rep::Ref);
+                self.arm(&mut arms, x);
+            }
+            let x = self.meet(arms, Rep::Ref);
+            return self.set(v, x);
+        }
+        self.usual(v);
+        if self.dead {
+            return;
+        }
+        let (x, t) = (self.raw(v), self.ty(v));
+        self.val[v as usize] = NONE;
+        let name = |s: &mut Self| {
+            let r = s.conv(x, Rep::Ref);
+            s.rt(Rt::name, &[r])
+        };
+        let x = if t.only(STR) { name(self) } else {
+            let (is, rep) = (self.is_kind_of(x, t, STR), self.out.rep(x));
+            self.either(is, rep, |s| { let y = name(s); s.conv(y, rep) }, |_| x)
+        };
+        self.set(v, x);
+    }
+
     // ----- comparing -----
     pub(super) fn same_text(&mut self, a: V, b: V) -> V {
         let (x, y) = (self.ty(a), self.ty(b));

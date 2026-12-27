@@ -59,7 +59,7 @@ fn order(a: &Infer, l: &Layout, known: &FxHashMap<Obj, Option<Vec<Atom>>>, all: 
                         _ => written(a, s),
                     };
                     // Every property is one of these, and at home.
-                    let names = names.filter(|names| !a.obj(s).dict && a.obj(s).props.iter().filter(|(_, p)| p.exists).all(|(n, p)| p.plain() && names.contains(n) && l.fixed(a, s, *n).is_some()));
+                    let names = names.filter(|names| !a.obj(s).table() && a.obj(s).props.iter().filter(|(_, p)| p.exists).all(|(n, p)| p.plain() && names.contains(n) && l.fixed(a, s, *n).is_some()));
                     match (names, &one) {
                         (None, _) => return Some(None),
                         (Some(n), Some(m)) if n != *m => return Some(None),
@@ -123,13 +123,13 @@ fn candidates(a: &Infer) -> FxHashMap<Obj, Vec<Part>> {
                     Op::DefProp(n) => Some(Part::Names(vec![*n])),
                     Op::CopyProps => from(args[1], &[]),
                     Op::ObjRest(skip) => {
-                        if let (Some(p), Some(o)) = (from(args[0], skip), a.site(i as FnId, v, 0)) {
+                        if let (Some(p), Some(o)) = (from(args[0], skip), a.site(i as FnId, v, None, 0)) {
                             out.insert(o, vec![p]);
                         }
                         continue;
                     }
                     Op::Made => {
-                        if let (Some(Some(p)), Some(o)) = (open.remove(&args[0]), a.site(i as FnId, args[0], 0)) {
+                        if let (Some(Some(p)), Some(o)) = (open.remove(&args[0]), a.site(i as FnId, args[0], None, 0)) {
                             out.insert(o, p);
                         }
                         continue;

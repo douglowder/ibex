@@ -3,6 +3,7 @@
 
 use super::arrays::Elems;
 use super::*;
+use crate::infer::cases::original;
 
 impl<'a> Low<'a> {
     /// The strings that `f` goes over, where nothing but the loop or the pattern sees how that is done.
@@ -55,7 +56,7 @@ impl<'a> Low<'a> {
             read(self)
         } else {
             let ok = self.cmp(Cc::Lo, i, n);
-            self.either(ok, rep, read, |s| s.known(Known::Odd(abi::UNDEF), rep))
+            self.either(ok, rep, read, |s| s.missing(rep))
         };
         self.set(v, x);
     }
@@ -153,12 +154,7 @@ impl<'a> Low<'a> {
                     (_, Some(_)) => self.last(a[0], true, rep),
                     _ => {
                         // Of several things, only generators return something of their own.
-                        let r = self.get(a[0], Rep::Ref);
-                        let p = self.ptr(r);
-                        let s = self.shape_of(p);
-                        let p = self.record(s);
-                        let kind = self.ld(Mt::U8, p, abi::SHAPES + abi::sh::KIND, Alias::Frozen, Rep::I32);
-                        let ours = self.cmpk(Cc::Eq, kind, abi::Kind::Generator as i64);
+                        let ours = self.is_generator(a[0]);
                         self.either(ours, rep, |s| s.last(a[0], true, rep), |s| s.get(a[1], rep))
                     }
                 };
@@ -197,7 +193,7 @@ impl<'a> Low<'a> {
                                     let d = s.data(p, e);
                                     s.load(e, d, i)
                                 },
-                                |s| s.known(Known::Odd(abi::UNDEF), rep),
+                                |s| s.missing(rep),
                             )
                         }
                     }
@@ -207,13 +203,13 @@ impl<'a> Low<'a> {
                             return;
                         }
                         let more = self.e(Op::Not, &[done], Rep::Bool);
-                        self.either(more, rep, |s| s.last(a[0], false, rep), |s| s.known(Known::Odd(abi::UNDEF), rep))
+                        self.either(more, rep, |s| s.last(a[0], false, rep), |s| s.missing(rep))
                     }
                 };
                 self.set(v, x);
             }
             Op::IterRest => {
-                let o = self.a.site(self.f, v, 0).unwrap();
+                let o = self.site(v, 0).unwrap();
                 let (r, slot) = (self.get(a[0], Rep::Ref), self.l.elem(o));
                 let x = if e.is_none() {
                     // The iterator goes on from where it is, and knows what its pairs look like.
@@ -254,24 +250,46 @@ impl<'a> Low<'a> {
             Op::ForInKeys => {
                 let x = self.raw(a[0]);
                 let y = self.rt(Rt::keys, &[x]);
+                let vm = self.vm();
+                let s = self.ld(Mt::W, vm, abi::vm::LISTS, Alias::Vm, Rep::I32);
+                self.lists.insert(v, s);
                 self.set(v, y);
             }
             Op::ForInHas => {
                 // Text never changes, and nothing else that isn't an object has names to list.
                 let fixed = self.objs(a[0]).iter().all(|&o| {
                     let x = self.a.obj(o);
-                    !x.dict && matches!(x.kind, OKind::Literal | OKind::Instance(_)) && x.props.values().all(|p| p.always || !p.exists)
+                    !x.table() && matches!(x.kind, OKind::Literal | OKind::Instance(_)) && x.props.values().all(|p| p.always || !p.exists)
                 });
                 let x = if fixed && !t.may(BIG) {
                     self.k(1, Rep::Bool)
                 } else {
-                    let (is, t) = (self.is_kind(a[0], OBJ), t.keep(OBJ));
-                    self.either(is, Rep::Bool, |s| s.with(a[0], t, |s| s.is_in(a[1], a[0])), |s| s.k(1, Rep::Bool))
+                    let ask = |s: &mut Self| {
+                        let is = s.is_kind(a[0], OBJ);
+                        s.either(is, Rep::Bool, |s| s.with(a[0], t.keep(OBJ), |s| s.is_in(a[1], a[0])), |s| s.k(1, Rep::Bool))
+                    };
+                    match self.still(a[0], a[1]) {
+                        Some(same) => self.either(same, Rep::Bool, |s| s.k(1, Rep::Bool), ask),
+                        None => ask(self),
+                    }
                 };
                 self.set(v, x);
             }
             _ => unreachable!(),
         }
+    }
+    /// If a key comes from a loop over an object's names: does the object still have the shape that it had when they were
+    /// listed? Then it has them all.
+    pub(super) fn still(&mut self, base: V, k: V) -> Option<V> {
+        let key = original(self.src, k);
+        let list = *self.src.args(key).first().filter(|_| self.src.op(key) == &Op::IterValue)?;
+        let then = *self.lists.get(&list)?;
+        if original(self.src, self.src.args(list)[0]) != original(self.src, base) {
+            return None;
+        }
+        let x = self.raw(base);
+        let (_, s, _) = self.any_shape(x);
+        Some(self.cmp(Cc::Eq, s, then))
     }
     /// An iterator object. Kind 0 gives values, 1 keys, 2 pairs, and 3 whatever a loop over the value gives.
     pub(super) fn new_iter(&mut self, v: V, x: V, what: i64) -> V {
@@ -281,7 +299,7 @@ impl<'a> Low<'a> {
     }
     /// The shape of the arrays of a key and a value that an instruction makes for each entry of a `Map`.
     pub(super) fn pairs(&self, v: V) -> i64 {
-        self.a.site(self.f, v, 9).map_or(0, |o| self.l.elem(o).array()) as i64
+        self.site(v, 9).map_or(0, |o| self.l.elem(o).array()) as i64
     }
     // ----- generators -----
     /// Can this be a generator, which runs code of the program when it is iterated?
@@ -307,7 +325,7 @@ impl<'a> Low<'a> {
             return self.take(it, if returned { h.result() } else { h.value() }, rep);
         }
         if let Some((w, what)) = self.walk(it) {
-            return if returned { self.known(Known::Odd(abi::UNDEF), rep) } else { self.item(it, w, what, rep) };
+            return if returned { self.missing(rep) } else { self.item(it, w, what, rep) };
         }
         let (r, k) = (self.get(it, Rep::Ref), self.i(returned as i64));
         let x = self.rt(Rt::iter_value, &[r, k]);
@@ -370,6 +388,33 @@ impl<'a> Low<'a> {
         let x = self.i(state as i64);
         self.keep(it, n, Arg::New(x), &Ty::number());
     }
+    pub(super) fn is_generator(&mut self, v: V) -> V {
+        let r = self.get(v, Rep::Ref);
+        let p = self.ptr(r);
+        let s = self.shape_of(p);
+        let p = self.record(s);
+        let kind = self.ld(Mt::U8, p, abi::SHAPES + abi::sh::KIND, Alias::Frozen, Rep::I32);
+        self.cmpk(Cc::Eq, kind, abi::Kind::Generator as i64)
+    }
+    /// The object that `next`, `throw` or `return` gives, unless that never comes back.
+    pub(super) fn stepped(&mut self, o: Obj, it: V, sent: Arg, mode: i64) -> V {
+        let done = self.advance(it, sent, mode);
+        if self.dead {
+            return NONE;
+        }
+        let names = ["value", "done"].map(|n| self.a.p.atoms.find(n).unwrap());
+        let of = |i: usize| &self.a.obj(o).props[&names[i]].cell.ty;
+        let (rep, may) = (rep_of(of(0)), of(1));
+        let x = match (may.may(FALSE), may.may(TRUE)) {
+            (true, false) => self.last(it, false, rep),
+            (false, _) => self.last(it, true, rep),
+            _ => {
+                let more = self.e(Op::Not, &[done], Rep::Bool);
+                self.either(more, rep, |s| s.last(it, false, rep), |s| s.last(it, true, rep))
+            }
+        };
+        self.made_with(o, &[(names[0], Arg::New(x)), (names[1], Arg::New(done))])
+    }
     pub(super) fn generator(&mut self, v: V, op: &Op, a: &[V]) {
         let h = self.src.halves.as_ref().unwrap();
         match op {
@@ -384,6 +429,10 @@ impl<'a> Low<'a> {
                     }
                 }
                 let p = self.alloc(self.l.sizes[&o], self.l.shape[&o]);
+                if h.stream {
+                    let nobody = self.k(0, Rep::Ref);
+                    self.st(Mt::W, p, abi::STREAM_QUEUE, Alias::Promise, nobody);
+                }
                 // The collector looks at every place that can hold a reference, filled or not.
                 for &n in h.names.iter().filter(|n| !vals.iter().any(|x| x.0 == **n)) {
                     match self.l.homes.get(&n) {

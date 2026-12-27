@@ -71,8 +71,11 @@ fn folder(name: &str) -> PathBuf {
     fs::create_dir_all(&dir).unwrap();
     dir
 }
+/// A program can ask for flags in its first line.
 fn build(source: &Path, flags: &[&str], to: &Path) -> Result<(), String> {
-    let r = run(Command::new(env!("CARGO_BIN_EXE_ibex4")).arg("build").arg(source).arg("-o").arg(to).args(flags), to);
+    let text = fs::read_to_string(source).unwrap();
+    let more = text.lines().next().and_then(|l| l.strip_prefix("// with: ")).unwrap_or("").split_whitespace();
+    let r = run(Command::new(env!("CARGO_BIN_EXE_ibex4")).arg("build").arg(source).arg("-o").arg(to).args(flags).args(more), to);
     if r.status.is_some_and(|s| s.success()) { Ok(()) } else { Err(r.err) }
 }
 

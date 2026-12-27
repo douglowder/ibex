@@ -15,9 +15,10 @@ impl<'a> Low<'a> {
             _ => None,
         }
     }
-    /// Can only the runtime tell whether this has a method called `then`, because it takes names at run time?
+    /// Does the runtime have to look at this first? It could be a promise, or something with a method called `then`.
     fn may_wait(&self, x: V) -> bool {
-        self.is_promise(x) != Some(false) || self.objs(x).iter().any(|&o| self.a.obj(o).dict)
+        let has = |o: Obj| self.a.obj(o).dict || self.a.p.atoms.find("then").is_some_and(|n| self.a.inherits(o, n));
+        self.is_promise(x) != Some(false) || self.objs(x).iter().any(|&o| has(o))
     }
     /// A new promise, with an answer if there is one already.
     pub(super) fn new_promise(&mut self, answer: Option<V>) -> V {
@@ -68,7 +69,7 @@ impl<'a> Low<'a> {
     /// nothing else first, whether it may go on instead of stopping. The running one needs that permission itself.
     pub(super) fn allow(&mut self, g: FnId) {
         let Some(&how) = self.src.direct.get(&self.now) else { return };
-        if !self.a.p.fns[g as usize].halves.as_ref().is_some_and(|h| h.waits && h.resume != g) {
+        if !self.a.p.fns[g as usize].halves.as_ref().is_some_and(|h| h.waits && !h.stream && h.resume != g) {
             return;
         }
         let how = self.get(how, Rep::I32);
@@ -89,6 +90,10 @@ impl<'a> Low<'a> {
             Op::NewPromise => {
                 let r = self.new_promise(None);
                 self.set(v, r);
+            }
+            Op::Resolve if self.a.library_at(self.f, v, "$fulfill").is_some() => {
+                let g = self.a.library_at(self.f, v, "$fulfill").unwrap();
+                self.call_fn(g, NONE, Arg::Undef, &[Arg::Src(a[0]), Arg::Src(a[1])]);
             }
             Op::Resolve => {
                 let (p, x) = (self.get(a[0], Rep::Ref), self.raw(a[1]));
@@ -119,7 +124,7 @@ impl<'a> Low<'a> {
             Op::Ready => {
                 let (how, vm) = (self.get(a[1], Rep::I32), self.vm());
                 let n = self.ld(Mt::W, vm, abi::vm::JOBS, Alias::Jobs, Rep::I32);
-                let mut ok = self.cmpk(Cc::Ne, how, 0);
+                let mut ok = self.cmpk(Cc::Gt, how, 0);
                 let idle = self.cmpk(Cc::Eq, n, 0);
                 ok = self.alu(Alu::And, ok, idle);
                 let there = match self.is_promise(a[0]) {

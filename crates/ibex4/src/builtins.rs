@@ -36,12 +36,17 @@ impl Bi {
             "Map#\0iterator" => "Map#entries",
             "Set#\0iterator" => "Set#values",
             "Iterator#\0iterator" => "%itself",
+            "AsyncGenerator#\0asyncIterator" => "%asyncItself",
             "String#\0iterator" => "%points",
             _ => name,
         };
         MAP.with(|m| m.get(name).map(|&i| Bi(i)))
     }
     /// The method that every value of a class has, without those of plain objects.
+    /// What all of a family are called, such as `Object#`.
+    pub fn all(family: &str) -> impl Iterator<Item = &'static str> {
+        NAMES.iter().filter_map(move |n| n.1.strip_prefix(family))
+    }
     pub fn method(class: &str, name: &str) -> Option<Bi> {
         let typed = class == "Typed" && !ibex4_abi::NOT_TYPED.contains(&name);
         Bi::find(&format!("{class}#{name}")).or_else(|| typed.then(|| Bi::find(&format!("Array#{name}")))?)
@@ -58,8 +63,19 @@ impl Bi {
     pub fn name(self) -> &'static str {
         NAMES[self.0 as usize].1
     }
+    /// The class whose instances inherit from this, if it isn't a function.
+    pub fn standard(self) -> Option<&'static str> {
+        ibex4_abi::standard(self.name())
+    }
+    /// What the instances of a built-in class inherit from.
+    pub fn prototype(class: &str) -> Option<Bi> {
+        Bi::find(&format!("{class}.prototype"))
+    }
     /// What the function itself says it's called.
     pub fn label(self) -> &'static str {
+        if self.name() == "Function.prototype" {
+            return "";
+        }
         self.name().rsplit(['.', '#']).next().unwrap()
     }
 }

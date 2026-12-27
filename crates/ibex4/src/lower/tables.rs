@@ -6,7 +6,6 @@
 
 use super::arrays::Elems;
 use super::*;
-use crate::builtins::Bi;
 use crate::infer::NO_OBJ;
 
 /// The entry for a key: the collection, its table, the key as entries hold it, and the entry or 0.
@@ -39,6 +38,27 @@ pub(super) enum Walk {
 impl Low<'_> {
     pub(super) fn only_kind(&self, v: V, k: OKind) -> bool {
         self.ty(v).only(OBJ) && !self.objs(v).is_empty() && self.objs(v).iter().all(|&o| self.a.obj(o).kind == k)
+    }
+    /// Makes sure that a method that goes over a `Map` or a `Set` is called on one. The runtime looks itself, and so does
+    /// a lookup that compiled code can't do.
+    pub(super) fn need_receiver(&mut self, b: Bi, this: Arg) {
+        let (kind, shape) = match b.name().split_once('#') {
+            Some(("Map", "forEach" | "keys" | "values" | "entries")) => (OKind::Map, shape::MAP),
+            Some(("Set", "forEach" | "values" | "entries")) => (OKind::Set, shape::SET),
+            _ => return,
+        };
+        if matches!(this, Arg::Src(v) if self.only_kind(v, kind)) {
+            return;
+        }
+        let x = self.arg(this, Rep::Loose);
+        let s = self.any_shape(x).1;
+        let ok = self.cmpk(Cc::Eq, s, shape as i64);
+        self.either(ok, Rep::None, |_| NONE, |s| {
+            // This throws.
+            s.builtin_call(b, Arg::New(x), &[], 0);
+            s.stop();
+            NONE
+        });
     }
     pub(super) fn find(&mut self, m: V, k: V) -> Found {
         let (t, m) = (self.ty(k), self.get(m, Rep::Ref));
@@ -101,20 +121,21 @@ impl Low<'_> {
     pub(super) fn only_dictionaries(&self, base: V) -> bool {
         self.dictionaries(base) && self.objs(base).iter().all(|&o| self.l.table(o) || matches!(self.a.obj(o).kind, OKind::Builtin(_)))
     }
-    /// The key for a name, which has to be a string or a number.
+    /// The key for a name, which has to be a string, a symbol or a number.
     fn dict_key(&mut self, name: Name) -> DictKey {
-        let text = match name {
-            Name::Is(n) => Some(self.atom(n)),
+        let known = match name {
+            Name::Is(n) => Some((self.atom(n), !self.a.is_symbol(n))),
             Name::At(k) if self.ty(k).only(STR) => {
                 let r = self.get(k, Rep::Ref);
-                Some(self.flat(r))
+                Some((self.flat(r), true))
             }
+            Name::At(k) if self.ty(k).only(SYM) => Some((self.get(k, Rep::Ref), false)),
             Name::At(_) => None,
         };
-        if let Some(r) = text {
+        if let Some((r, text)) = known {
             let p = self.ptr(r);
             let hash = self.ld(Mt::W, p, abi::STR_HASH, Alias::Frozen, Rep::I32);
-            return DictKey { k: self.conv(r, Rep::Loose), hash, text: true, ok: None };
+            return DictKey { k: self.conv(r, Rep::Loose), hash, text, ok: None };
         }
         let Name::At(k) = name else { unreachable!() };
         let n = self.ty(k).num;
@@ -170,7 +191,7 @@ impl Low<'_> {
                     if let Some(b) = Bi::find(&format!("Object#{n}")) {
                         return s.known(Known::Builtin(b), Rep::Loose);
                     }
-                    if !abi::STANDARD.iter().any(|(c, all)| *c == "Object" && all.split(' ').any(|x| x == n)) {
+                    if !abi::has_method("Object", |x| x == n) {
                         return s.known(Known::Odd(abi::UNDEF), Rep::Loose);
                     }
                 }
@@ -234,6 +255,10 @@ impl Low<'_> {
         self.either(ok, Rep::None, look, other);
     }
 
+    /// A key that can be of several kinds, some of which tables know: the one to ask for first.
+    pub(super) fn key_kind(&self, k: &Ty) -> Option<u16> {
+        [STR, SYM].into_iter().find(|&x| k.may(x) && !k.only(x))
+    }
     /// `k in o`.
     pub(super) fn is_in(&mut self, k: V, o: V) -> V {
         let kt = self.ty(k);
@@ -263,11 +288,11 @@ impl Low<'_> {
             };
             return self.either(ok, Rep::Bool, there, |s| if beside { ask(s) } else { s.k(0, Rep::Bool) });
         }
-        if self.dictionaries(o) && kt.may(STR) && !kt.only(STR) {
-            let is = self.is_kind(k, STR);
-            return self.either(is, Rep::Bool, |s| s.with(k, kt.keep(STR), |s| s.is_in(k, o)), |s| s.with(k, kt.drop(STR), |s| s.is_in(k, o)));
+        if let Some(first) = self.key_kind(kt).filter(|_| self.dictionaries(o)) {
+            let is = self.is_kind(k, first);
+            return self.either(is, Rep::Bool, |s| s.with(k, kt.keep(first), |s| s.is_in(k, o)), |s| s.with(k, kt.drop(first), |s| s.is_in(k, o)));
         }
-        if self.dictionaries(o) && (kt.only(NUM) || kt.only(STR)) {
+        if self.dictionaries(o) && (kt.only(NUM) || kt.only(STR) || kt.only(SYM)) {
             let (x, key) = (self.raw(o), self.dict_key(Name::At(k)));
             let (p, ok) = self.dict_ok(x, &key);
             let look = |s: &mut Self| {
@@ -285,8 +310,14 @@ impl Low<'_> {
     }
     /// Does an object have a property of its own?
     pub(super) fn has_own(&mut self, o: V, k: V) -> V {
+        if let Some(same) = self.still(o, k) {
+            return self.either(same, Rep::Bool, |s| s.k(1, Rep::Bool), |s| s.owns(o, k));
+        }
+        self.owns(o, k)
+    }
+    fn owns(&mut self, o: V, k: V) -> V {
         let kt = self.ty(k);
-        if self.dictionaries(o) && kt.only(STR) {
+        if self.dictionaries(o) && (kt.only(STR) || kt.only(SYM)) {
             let (x, key) = (self.raw(o), self.dict_key(Name::At(k)));
             let (p, ok) = self.dict_ok(x, &key);
             let look = |s: &mut Self| {
@@ -304,9 +335,9 @@ impl Low<'_> {
             };
             return self.either(ok, Rep::Bool, look, other);
         }
-        if self.dictionaries(o) && kt.may(STR) {
-            let is = self.is_kind(k, STR);
-            return self.either(is, Rep::Bool, |s| s.with(k, kt.keep(STR), |s| s.has_own(o, k)), |s| s.with(k, kt.drop(STR), |s| s.has_own(o, k)));
+        if let Some(first) = self.key_kind(kt).filter(|_| self.dictionaries(o)) {
+            let is = self.is_kind(k, first);
+            return self.either(is, Rep::Bool, |s| s.with(k, kt.keep(first), |s| s.owns(o, k)), |s| s.with(k, kt.drop(first), |s| s.owns(o, k)));
         }
         let (o, k) = (self.raw(o), self.raw(k));
         self.rt(Rt::has_own, &[o, k])
@@ -316,7 +347,7 @@ impl Low<'_> {
     /// The methods that find a key. None if this can be something else than a `Map` or `Set`.
     pub(super) fn table_method(&mut self, name: &str, this: V, a: &[V]) -> Option<V> {
         let map = self.only_kind(this, OKind::Map);
-        if !(map || self.only_kind(this, OKind::Set)) || a.is_empty() {
+        if !(map || self.only_kind(this, OKind::Set)) || map != name.starts_with("Map#") || a.is_empty() {
             return None;
         }
         Some(match name.split('#').nth(1).unwrap() {

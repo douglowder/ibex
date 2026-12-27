@@ -3,7 +3,7 @@
 //!
 //! @ref LLP 0038#4-values-and-objects — one home per property name, program-wide
 
-use crate::infer::{Infer, OKind, Obj, Prop};
+use crate::infer::{AObj, Infer, OKind, Obj, Prop};
 use crate::ir::*;
 use crate::ty::*;
 use ibex4_abi::{self as abi, Store, sh, shape};
@@ -104,8 +104,18 @@ pub struct ShapeDef {
     pub names: Vec<Atom>,
     /// Function or class number.
     pub aux: u32,
-    /// Class whose prototype object these inherit from.
-    pub proto: Option<u32>,
+    pub root: Root,
+}
+/// What the objects of a shape inherit from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Root {
+    /// What every object of their kind does.
+    Usual,
+    Nothing,
+    /// The prototype of this class, which there is only one of.
+    Class(u32),
+    /// Each says so itself.
+    Inside,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -117,6 +127,8 @@ pub struct Sig {
     pub params: Vec<(u16, Rep)>,
     /// Arguments from this one on arrive in an array, after the other parameters.
     pub rest: Option<(u16, Obj)>,
+    /// The function only asks how many those are, so that is all it gets.
+    pub counted: bool,
     pub ret: Rep2,
 }
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +166,8 @@ pub struct Layout {
     pub recursive: Vec<bool>,
     /// Generators that have nothing to do when they are told to stop early.
     pub quiet: FxHashSet<FnId>,
+    /// Names under which some object has a getter or a setter.
+    pub accessors: FxHashSet<Atom>,
     /// Offset and slot of each captured variable in the function's object, and the object's size.
     pub caps: Vec<(Vec<(u32, Slot)>, u32)>,
 }
@@ -167,7 +181,7 @@ impl Layout {
         let private = |p: &crate::front::Private| abi::PRIVATE | if p.method { abi::PRIVATE_METHOD } else { 0 } | if p.is_static { abi::PRIVATE_STATIC } else { 0 };
         let mut l = Layout {
             homes: Default::default(),
-            privates: a.p.privates.iter().map(|(&n, p)| (n, private(p))).chain(a.p.iterator.map(|n| (n, 0))).collect(),
+            privates: a.p.privates.iter().map(|(&n, p)| (n, private(p))).collect(),
             parent: (0..a.objs.len() as u32).collect(),
             elems: Default::default(),
             shapes: vec![],
@@ -179,6 +193,7 @@ impl Layout {
             sigs: vec![],
             recursive: a.recursive(),
             quiet: (0..a.fns.len() as FnId).filter(|&f| a.fns[f as usize].reached && a.quiet(f)).collect(),
+            accessors: a.objs.iter().flat_map(|o| &o.props).filter(|(_, p)| p.get.is_some() || p.set.is_some()).map(|p| *p.0).collect(),
             caps: vec![],
         };
         l.group_arrays(a);
@@ -236,7 +251,7 @@ impl Layout {
             }
             let c = self.class(i as Obj);
             // The runtime makes the arrays in parsed JSON, and leaves holes when it grows one.
-            let (any, holes) = (o.generic || a.site(o.site.0, o.site.1, 1) == Some(i as Obj), o.holes);
+            let (any, holes) = (o.generic || o.nth == 1, o.holes);
             let e = ty.entry(c).or_insert((Ty::none(), false));
             e.0 = e.0.join(&o.elem.ty);
             e.1 |= holes;
@@ -262,26 +277,35 @@ impl Layout {
             near: FxHashSet<Atom>,
             uses: u32,
             first: u32,
+            /// Its object has a queue in the first place.
+            queued: bool,
         }
         let mut names: FxHashMap<Atom, Name> = Default::default();
-        for o in &a.objs {
-            if !matches!(o.kind, OKind::Literal | OKind::Instance(_) | OKind::Class(_) | OKind::Error | OKind::Json | OKind::Function(_) | OKind::Generator(_)) {
+        // If an object is written under any name, those that may be there are only some that happen to be known. No room is
+        // kept for many of them.
+        let few = |o: &AObj| o.props.values().filter(|p| p.exists).count() <= 16;
+        let counts = |o: &AObj, p: &Prop| !o.table() || p.always || few(o);
+        for (i, o) in a.objs.iter().enumerate() {
+            if !matches!(o.kind, OKind::Literal | OKind::Instance(_) | OKind::Class(_) | OKind::Error | OKind::Json | OKind::Function(_) | OKind::Generator(_) | OKind::Stream(_)) {
                 continue;
             }
             // Parsed objects can have any names. The ones the program mentions get homes together.
             let open = o.kind == OKind::Json;
             // A generator doesn't store what is always the same, except where the runtime looks.
-            let ours = if let OKind::Generator(g) = o.kind { Some((a.p.fns[g as usize].halves.as_ref().unwrap(), a.fns[g as usize].escapes && !a.p.fns[g as usize].halves.as_ref().unwrap().waits)) } else { None };
+            let ours = if let OKind::Generator(g) | OKind::Stream(g) = o.kind { Some((a.p.fns[g as usize].halves.as_ref().unwrap(), a.fns[g as usize].escapes && !a.p.fns[g as usize].halves.as_ref().unwrap().waits)) } else { None };
             let waste = |n: Atom, t: &Ty| ours.is_some_and(|(h, seen)| (t.is_none() || constant(a, t).is_some()) && !(seen && (n == h.value() || n == h.result())));
             // One that only ever has a getter or a setter holds no value. Another may get them after it held one.
             let held = |p: &Prop| p.get.is_none() && p.set.is_none() || p.stored || p.hidden || p.lent;
-            let here: Vec<Atom> = o.props.iter().filter(|(n, p)| (p.exists || open) && held(p) && !waste(**n, &p.cell.ty)).map(|p| *p.0).collect();
+            // Nor do objects say what they inherit from if their shape does.
+            let inside = self.root(a, i as Obj) == Root::Inside;
+            let here: Vec<Atom> = o.props.iter().filter(|(n, p)| (p.exists || open) && counts(o, p) && held(p) && !waste(**n, &p.cell.ty) && (inside || **n != a.p.above)).map(|p| *p.0).collect();
             if here.len() > 40 && ours.is_none() {
                 continue; // Everything goes to the object's own table.
             }
             for &n in &here {
                 let first = names.len() as u32;
-                let e = names.entry(n).or_insert_with(|| Name { ty: Ty::none(), near: Default::default(), uses: 0, first });
+                let e = names.entry(n).or_insert_with(|| Name { ty: Ty::none(), near: Default::default(), uses: 0, first, queued: false });
+                e.queued |= matches!(o.kind, OKind::Stream(_));
                 e.near.extend(here.iter().filter(|&&m| m != n));
                 e.uses += 1;
                 if !o.dict && !open {
@@ -296,7 +320,7 @@ impl Layout {
             let slot = if x.ty.is_none() { Slot::ANY } else { Slot::of(&x.ty) };
             let size = slot.size();
             let mut off = 8;
-            while x.near.iter().filter_map(|m| self.homes.get(m)).any(|h| h.off < off + size && off < h.off + h.slot.size()) {
+            while x.queued && off < abi::STREAM_QUEUE + 4 || x.near.iter().filter_map(|m| self.homes.get(m)).any(|h| h.off < off + size && off < h.off + h.slot.size()) {
                 off += size;
             }
             if off + size <= sh::MAX_SIZE {
@@ -304,14 +328,15 @@ impl Layout {
             }
         }
         for (i, o) in a.objs.iter().enumerate() {
-            let ends = o.props.iter().filter(|(_, p)| p.exists).filter_map(|(n, _)| self.homes.get(n)).map(|h| h.off + h.slot.size());
+            let own = |n: Atom| n != a.p.above || self.root(a, i as Obj) == Root::Inside;
+            let ends = o.props.iter().filter(|(n, p)| p.exists && counts(o, p) && own(**n)).filter_map(|(n, _)| self.homes.get(n)).map(|h| h.off + h.slot.size());
             self.sizes.insert(i as Obj, round(ends.max().unwrap_or(16), 8).max(16));
         }
     }
     /// The home of a property on every object made at a place, if it's always there and always at home.
     pub fn fixed(&self, a: &Infer, o: Obj, name: Atom) -> Option<Home> {
         let x = a.obj(o);
-        if x.dict || !matches!(x.kind, OKind::Literal | OKind::Instance(_) | OKind::Error | OKind::Class(_)) {
+        if x.table() || !matches!(x.kind, OKind::Literal | OKind::Instance(_) | OKind::Error | OKind::Class(_)) {
             return None;
         }
         let p = x.props.get(&name)?;
@@ -324,6 +349,30 @@ impl Layout {
     pub fn born(&self, o: Obj) -> &[Atom] {
         self.shape.get(&o).filter(|&&n| n >= shape::FIRST).map_or(&[], |&n| &self.shapes[(n - shape::FIRST) as usize].names)
     }
+    /// What the objects that are made at a place inherit from.
+    pub fn root(&self, a: &Infer, o: Obj) -> Root {
+        let x = a.obj(o);
+        if let Some(p) = x.proto {
+            return if let OKind::Proto(c) = a.obj(p).kind { Root::Class(c) } else { Root::Usual };
+        }
+        // Only what a class itself makes has its private methods.
+        let brands = |c: u32| {
+            let all = a.find_single(OKind::Proto(c)).map_or(vec![], |p| a.chain(p));
+            all.iter().any(|&p| a.obj(p).props.iter().any(|(&n, p)| p.exists && n != a.p.above && a.is_private(n)))
+        };
+        match x.props.get(&a.p.above).filter(|p| p.exists) {
+            None if x.rootless => Root::Nothing,
+            None => Root::Usual,
+            // What the runtime makes always says so.
+            _ if x.cloned => Root::Inside,
+            Some(p) => match constant(a, &p.cell.ty) {
+                Some(Known::Proto(c)) if !brands(c) => Root::Class(c),
+                Some(Known::Odd(abi::UNDEF)) => Root::Usual,
+                Some(Known::Odd(abi::NULL)) => Root::Nothing,
+                _ => Root::Inside,
+            },
+        }
+    }
     /// Is an object made here a table from the start?
     pub fn table(&self, o: Obj) -> bool {
         self.shape.get(&o) == Some(&shape::DICT)
@@ -333,9 +382,11 @@ impl Layout {
         let x = a.obj(o);
         match x.kind {
             OKind::Literal | OKind::Instance(_) | OKind::Function(_) | OKind::Class(_) => {
-                // What the runtime adds after the object was made gives it another shape.
+                // What the runtime adds after the object was made gives it another shape. What an object inherits from
+                // never changes, and what a plain function has for its instances shows only once something replaces it.
                 let born = self.born(o);
-                !x.dict && !x.frozen && !x.cloned && x.props.iter().all(|(n, p)| !p.exists || (p.always && !p.guarded && !(p.hidden && p.lent) && born.contains(n)))
+                let still = |n: Atom, p: &Prop| n == a.p.above || matches!(x.kind, OKind::Function(_)) && !p.stored && a.p.atoms.bytes(n) == b"prototype";
+                !x.table() && !x.frozen && !x.cloned && x.props.iter().all(|(n, p)| !p.exists || (p.always && !p.guarded && !(p.hidden && p.lent) && born.contains(n)) || still(*n, p))
             }
             _ => false,
         }
@@ -363,8 +414,8 @@ impl Layout {
         }
         for o in order {
             let x = a.obj(o);
-            let mut d = ShapeDef { obj: o, kind: abi::Kind::Object, size: self.sizes[&o], names: vec![], aux: 0, proto: None };
-            if x.dict && a.starts_empty(o) {
+            let mut d = ShapeDef { obj: o, kind: abi::Kind::Object, size: self.sizes[&o], names: vec![], aux: 0, root: self.root(a, o) };
+            if x.table() && x.filled && a.starts_empty(o) {
                 self.shape.insert(o, shape::DICT);
                 continue;
             }
@@ -374,16 +425,18 @@ impl Layout {
                         _ if self.whole.contains_key(&o) => d.names = self.whole[&o].clone(),
                         Op::NewObj(n) => n.iter().for_each(|n| if !d.names.contains(n) { d.names.push(*n) }),
                         // What an iterator's methods give.
-                        Op::Call if !x.cloned => d.names = ["value", "done"].iter().filter_map(|n| a.p.atoms.find(n)).filter(|n| x.props.get(n).is_some_and(|p| p.always)).collect(),
+                        Op::Call | Op::Answer(_) if !x.cloned => d.names = ["value", "done"].iter().filter_map(|n| a.p.atoms.find(n)).filter(|n| x.props.get(n).is_some_and(|p| p.always)).collect(),
                         _ => {}
+                    }
+                    if d.root == Root::Inside && !x.cloned {
+                        d.names = vec![a.p.above];
                     }
                 }
                 OKind::Instance(c) => {
-                    d.names = x.props.iter().filter(|(_, p)| p.born).map(|p| *p.0).collect();
+                    d.names = x.props.iter().filter(|(n, p)| p.born && (**n != a.p.above || d.root == Root::Inside)).map(|p| *p.0).collect();
                     // An error that is given a message has it before anything its class adds.
                     let given = |n: &Atom| x.error && x.props[n].hidden;
                     d.names.sort_by_key(|n| !given(n));
-                    d.proto = Some(c);
                     d.aux = c;
                 }
                 OKind::Function(f) => {
@@ -391,8 +444,8 @@ impl Layout {
                     d.aux = f;
                     d.size = 0; // set from the captures
                 }
-                OKind::Generator(f) => {
-                    d.kind = abi::Kind::Generator;
+                OKind::Generator(f) | OKind::Stream(f) => {
+                    d.kind = if matches!(x.kind, OKind::Stream(_)) { abi::Kind::Stream } else { abi::Kind::Generator };
                     d.aux = f;
                     d.names = a.p.fns[f as usize].halves.as_ref().unwrap().names.clone();
                 }
@@ -406,7 +459,7 @@ impl Layout {
             // An object that takes names at run time may hold values that a home can't. Those go to its own table, and
             // what follows them is added when the program runs too, so that its properties are listed in order.
             let good = |n: &Atom| self.homes.get(n).is_some_and(|h| crate::lower::admits(h.slot, &x.props[n].cell.ty));
-            if d.kind == abi::Kind::Generator {
+            if matches!(d.kind, abi::Kind::Generator | abi::Kind::Stream) {
                 d.names.retain(good); // Nothing lists these.
             } else {
                 let n = d.names.iter().take_while(|n| good(n)).count();
@@ -422,10 +475,9 @@ impl Layout {
 
     // ----- variables -----
     fn place_globals(&mut self, a: &Infer) {
-        let early = read_early(a);
         let mut off = abi::GLOBALS;
         for (i, g) in a.globals.iter().enumerate() {
-            let checked = early.contains(&(i as u32));
+            let checked = a.early.contains(&(i as u32)) && !a.p.globals[i].hoisted;
             let mut t = g.ty.clone();
             if checked {
                 t = t.join(&Ty::kinds(EMPTY));
@@ -454,7 +506,7 @@ fn signature(a: &Infer, f: FnId) -> Sig {
             match *g.op(v) {
                 Op::Param(i) => used.push(i),
                 Op::This => s.this = Some(rep_of(&x.this.ty)).filter(|r| *r != Rep::None && constant(a, &x.this.ty).is_none()),
-                Op::Capture(i) if constant(a, &x.caps[i as usize].ty).is_none() => s.env = true,
+                Op::Capture(i) if constant(a, &a.fns[a.origin(f) as usize].caps[i as usize].ty).is_none() => s.env = true,
                 Op::SelfFn if constant(a, &x.vals[v as usize]).is_none() => s.env |= g.insts.iter().any(|i| i.a.iter().enumerate().any(|(k, &w)| w == v && (k, &i.op) != (0, &Op::Call))) || g.blocks.iter().any(|b| b.term.uses().contains(&v)),
                 _ => {}
             }
@@ -472,8 +524,24 @@ fn signature(a: &Infer, f: FnId) -> Sig {
         }
     }
     s.rest = x.rest;
+    s.counted = x.rest.is_some() && counts(a, f);
     s.ret = Rep2(if constant(a, &x.ret.ty).is_some() { Rep::None } else { rep_of(&x.ret.ty) });
     s
+}
+
+/// Does a function do nothing with its rest parameter, or with `arguments`, but read how long it is?
+fn counts(a: &Infer, f: FnId) -> bool {
+    let (g, live) = (&a.p.fns[f as usize], &a.fns[f as usize].live);
+    if let Some(all) = (0..g.insts.len() as V).find(|&v| matches!(g.op(v), Op::Rest(_))) {
+        let length = |v: V| matches!(*g.op(v), Op::GetProp(n) if a.p.atoms.bytes(n) == b"length");
+        return g.rpo().into_iter().filter(|&b| live[b as usize]).all(|b| {
+            let b = g.b(b);
+            b.insts.iter().all(|&v| !g.args(v).contains(&all) || length(v)) && !b.term.uses().contains(&all)
+        });
+    }
+    // A constructor that nobody wrote hands it on.
+    let up = a.parents[a.class_of(f).0 as usize].ty.objs.list();
+    matches!(up, &[p] if matches!(a.obj(p).kind, OKind::Class(p) if counts(a, a.p.classes[p as usize].ctor)))
 }
 
 /// A value that is known without looking.
@@ -481,11 +549,16 @@ fn signature(a: &Infer, f: FnId) -> Sig {
 pub enum Known {
     Num(f64),
     Str(Atom),
+    Sym(Atom),
     /// One of the pseudo-objects.
     Odd(u32),
     Func(FnId),
     Class(u32),
+    /// What the instances of a class or a plain function inherit from.
+    Proto(u32),
     Builtin(crate::builtins::Bi),
+    /// What the instances of a built-in class inherit from.
+    Standard(crate::builtins::Bi),
 }
 pub fn constant(a: &Infer, t: &Ty) -> Option<Known> {
     Some(match t.k {
@@ -502,65 +575,21 @@ pub fn constant(a: &Infer, t: &Ty) -> Option<Known> {
             &[s] => Known::Str(s),
             _ => return None,
         },
+        SYM => match t.syms.list() {
+            &[s] => Known::Sym(s),
+            _ => return None,
+        },
         OBJ => match t.objs.list() {
             &[o] => match a.obj(o).kind {
                 OKind::Function(f) if a.is_static(f) => Known::Func(f),
                 OKind::Class(c) if a.p.classes[c as usize].once => Known::Class(c),
+                OKind::Proto(c) if a.exists_once(o) => Known::Proto(c),
                 OKind::Builtin(b) => Known::Builtin(b),
+                OKind::Standard(b) => Known::Standard(b),
                 _ => return None,
             },
             _ => return None,
         },
         _ => return None,
     })
-}
-
-/// Globals that a function might read before their declarations have run.
-fn read_early(a: &Infer) -> FxHashSet<u32> {
-    let (number, main) = a.main();
-    let d = Dom::new(main);
-    // Which functions each instruction can lead to running.
-    let mut out = FxHashSet::default();
-    let mut init: FxHashMap<u32, (B, usize)> = Default::default();
-    for &b in &d.order {
-        for (i, &v) in main.b(b).insts.iter().enumerate() {
-            if let Op::InitGlobal(g) = *main.op(v) {
-                init.insert(g, (b, i));
-            }
-        }
-    }
-    let reads: Vec<Vec<u32>> = (0..a.p.fns.len())
-        .map(|f| {
-            let f = &a.p.fns[f];
-            f.rpo().iter().flat_map(|&b| f.b(b).insts.iter()).filter_map(|&v| if let Op::GetGlobal(g) = *f.op(v) { Some(g) } else { None }).collect()
-        })
-        .collect();
-    let calls = a.call_graph();
-    let before = |at: (B, usize), then: (B, usize)| if at.0 == then.0 { at.1 < then.1 } else { d.dominates(at.0, then.0) };
-    let mut seen: FxHashMap<FnId, Vec<(B, usize)>> = Default::default();
-    for &b in &d.order {
-        for (i, &v) in main.b(b).insts.iter().enumerate() {
-            if let Op::GetGlobal(g) = *main.op(v) {
-                if a.p.globals[g as usize].declared && !init.get(&g).is_some_and(|&p| before(p, (b, i))) {
-                    out.insert(g);
-                }
-            }
-            // Only the first places matter: a call that an earlier one dominates adds nothing.
-            let mut work: Vec<FnId> = a.calls_at(number, v);
-            while let Some(f) = work.pop() {
-                let at = seen.entry(f).or_default();
-                if at.iter().any(|&p| p == (b, i) || before(p, (b, i))) {
-                    continue;
-                }
-                at.push((b, i));
-                for &g in &reads[f as usize] {
-                    if a.p.globals[g as usize].declared && !init.get(&g).is_some_and(|&p| before(p, (b, i))) {
-                        out.insert(g);
-                    }
-                }
-                work.extend(&calls[f as usize]);
-            }
-        }
-    }
-    out
 }

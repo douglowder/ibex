@@ -16,7 +16,7 @@ impl Low<'_> {
         if name.starts_with("String#") && !self.ty(this).only(STR) {
             return None;
         }
-        let undefined = |s: &mut Self| s.known(Known::Odd(abi::UNDEF), rep);
+        let undefined = |s: &mut Self| s.missing(rep);
         Some(match name {
             "String#charCodeAt" | "String#codePointAt" if a.len() == 1 && num(self, 0) => {
                 let points = name == "String#codePointAt";
@@ -218,7 +218,7 @@ impl Low<'_> {
                 let all = self.i((name == "String#replaceAll") as i64);
                 self.rt(Rt::str_put, &[r, x, by, all])
             }
-            "String#localeCompare" if a.len() == 1 && plain(self, 0) => {
+            "String#localeCompare" if a.len() <= 3 && plain(self, 0) && a[1..].iter().enumerate().all(|(i, &x)| self.ty(x).only(UNDEF) || i == 0 && self.is_english(x)) => {
                 let (r, x) = (self.flat_str(this), self.flat_str(a[0]));
                 self.rt(Rt::str_order, &[r, x])
             }
@@ -282,6 +282,47 @@ impl Low<'_> {
             }
             _ => return None,
         })
+    }
+    /// Calls a method that takes positions in a text, if some of these are numbers that may be missing, as when they were
+    /// found earlier or not at all.
+    pub(super) fn unsure(&mut self, v: V, b: Bi, this: V, a: &[V]) -> bool {
+        let places = match b.name() {
+            "String#charCodeAt" | "String#codePointAt" | "String#charAt" | "String#at" => 0..1,
+            "String#slice" | "String#substring" | "String#substr" => 0..2,
+            "String#indexOf" | "String#includes" | "String#startsWith" if a.first().is_some_and(|&x| !self.ty(x).may(OBJ | SYM | BIG)) => 1..2,
+            _ => return false,
+        };
+        let places = a.get(places.start..places.end.min(a.len())).unwrap_or(&[]);
+        let open: Vec<V> = places.iter().copied().filter(|&x| !self.ty(x).only(NUM)).collect();
+        if open.is_empty() || !self.ty(this).only(STR) || !places.iter().all(|&x| self.ty(x).may(NUM)) {
+            return false;
+        }
+        let all: Vec<V> = open.iter().map(|&x| self.is_kind(x, NUM)).collect();
+        let ok = all[1..].iter().fold(all[0], |x, &y| self.e(Op::A(Alu::And), &[x, y], Rep::Bool));
+        let rep = rep_of(self.ty(v));
+        let sure = |s: &mut Self| {
+            s.numbers(&open, &mut |s| s.call_builtin(v, b, this, a));
+            let x = s.get(v, rep);
+            s.val[v as usize] = NONE;
+            x
+        };
+        let other = |s: &mut Self| {
+            let args: Vec<Arg> = a.iter().map(|&x| Arg::Src(x)).collect();
+            s.builtin_call(b, Arg::Src(this), &args, 0)
+        };
+        let x = self.either(ok, rep, sure, other);
+        self.set(v, x);
+        true
+    }
+    /// Does something where these values are known to be numbers.
+    fn numbers(&mut self, list: &[V], run: &mut dyn FnMut(&mut Self)) {
+        match list {
+            [] => run(self),
+            &[x, ref more @ ..] => {
+                let t = self.ty(x).keep(NUM);
+                self.with(x, t, |s| s.numbers(more, run));
+            }
+        }
     }
     /// If a value is a certain text, such as an alphabet: a table with the first place of each one-byte character in it.
     fn places(&mut self, v: V) -> Option<u32> {
@@ -408,5 +449,10 @@ impl Low<'_> {
             let end = s.i(0);
             s.rt(Rt::str_has, &[r, x, end])
         })
+    }
+    /// Is this the name of a language whose texts are compared as usual?
+    fn is_english(&self, v: V) -> bool {
+        let (t, usual) = (self.ty(v), |n: &str| n == "en" || n.strip_prefix("en-").is_some_and(|x| x.len() == 2 && x.bytes().all(|c| c.is_ascii_alphabetic())));
+        t.only(STR) && !t.strs.any() && t.strs.list().iter().all(|&n| usual(&self.a.p.atoms.get(n)))
     }
 }

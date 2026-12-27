@@ -10,7 +10,7 @@ use ibex4_abi::{self as abi, Kind};
 pub fn is(vm: Vm, r: R) -> bool {
     match vm.kind(r) {
         Kind::Object | Kind::Function => object::is_closed(vm, r),
-        Kind::Arr | Kind::Typed | Kind::Map | Kind::Set | Kind::Regex => vm.extra(r) != 0 && object::is_closed(vm, vm.extra(r)),
+        Kind::Arr | Kind::Typed | Kind::Map | Kind::Set | Kind::WeakMap | Kind::WeakSet | Kind::Regex => vm.extra(r) != 0 && object::is_closed(vm, vm.extra(r)),
         _ => false,
     }
 }
@@ -19,7 +19,7 @@ pub fn freeze(vm: Vm, r: R) -> Res<()> {
         Kind::Object | Kind::Function => object::freeze(vm, r),
         Kind::Typed if array::len(vm, r) > 0 => return vm.type_error("Cannot freeze array buffer views with elements"),
         Kind::Regex if crate::regex::moves(vm, r) => sys::unsupported("freezing a regular expression that remembers a position"),
-        Kind::Arr | Kind::Typed | Kind::Map | Kind::Set | Kind::Regex => object::freeze(vm, object::adding(vm, r)),
+        Kind::Arr | Kind::Typed | Kind::Map | Kind::Set | Kind::WeakMap | Kind::WeakSet | Kind::Regex => object::freeze(vm, object::adding(vm, r)),
         _ => sys::unsupported("freezing this kind of object"),
     }
     Ok(())

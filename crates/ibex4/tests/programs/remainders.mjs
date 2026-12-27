@@ -19,3 +19,20 @@ const neg = []; for (let i = -13; i < 14; i++) neg.push([i % 4, i % -4, i % 5, 1
 const wrap = (i, n) => ((i % n) + n) % n; show([-7, -1, 0, 1, 7, 13].map((i) => [wrap(i, 7), wrap(i, 5), wrap(i * 1e10, 7), wrap(i, -3), wrap(i, 0)].join(' ')).join('\n'));
 let lo = -2147483648; show(lo % -1, (lo | 0) % -1, (lo | 0) % 3, [lo, 5].map((x) => x % 7), [lo, -5].map((x) => (x | 0) % -1).map(s));
 for (let i = -3; i <= 0; i++) { const z = i % 3; show(z ? 'yes' : 'no', z === 0, z || 'none', z ?? 'null', [z].includes(0), [z].indexOf(-0), new Set([z]).has(0), Math.max(z, 0), Math.min(z, 0), JSON.stringify(z), z > -1); }
+// A missing Int32 element has no remainder. Check the sign of zero and evaluation of the divisor too.
+let calls = 0;
+function positive(i) { calls++; return (i & 7) + 1; }
+function optional(a) {
+  for (let i = -1; i <= a.length; i++) {
+    const x = a[i], r = x % 3;
+    show(s(r), r === 2, s(x % positive(i)), calls, s(x % 1), s(x % 0), s(x % -1));
+  }
+}
+optional(new Int32Array([-2147483648, -6, -1, 0, 2, 3, 2147483647]));
+optional(new Int32Array(0));
+// For (2 ** 53 + 2) % 3, subtracting a separately rounded product would give 2 instead of 1.
+// Multiples, adjacent doubles, ties, and divisors on both sides of the estimate test.
+for (const x of [0, -0, 5e-324, -5e-324, 2.9999999999999996, -3, 3.0000000000000004, 14.999999999999998, 49,
+  2147483646.9999998, 2147483647, 2 ** 53, -(2 ** 53), 2 ** 53 + 2, 13510798882111490, 2 ** 54, 1e300, Infinity, -Infinity, NaN]) {
+  show(s(x % 3), s(x % 5), s(x % 7), s(x % 49), s(x % 2147483647));
+}

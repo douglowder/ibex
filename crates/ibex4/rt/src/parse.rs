@@ -389,7 +389,7 @@ impl<U: Unit> Parser<U> {
         if last == 0 {
             let at = start.space();
             if at.peek() == b'}' as u32 {
-                return Ok((abi::reference(object::new(vm)), at.skip(1)));
+                return Ok((abi::reference(object::parsed(vm)), at.skip(1)));
             }
             return self.names_from(at, 0, vm.s().temps.len(), outer, true);
         }
@@ -408,7 +408,7 @@ impl<U: Unit> Parser<U> {
             } else {
                 let at = at.space();
                 if i == f.from && at.peek() == b'}' as u32 {
-                    return Ok((abi::reference(object::new(vm)), at.skip(1)));
+                    return Ok((abi::reference(object::parsed(vm)), at.skip(1)));
                 }
                 return self.again(r, f, i, None, at, outer);
             }
@@ -499,7 +499,7 @@ impl<U: Unit> Parser<U> {
             vm.s().temps.push(v);
             (more, at) = self.more(at, b'}')?;
         }
-        let r = if list.is_empty() { self.finish(state, base, outer) } else { object::build(vm, &list, base) };
+        let r = if list.is_empty() { self.finish(state, base, outer) } else { object::build(vm, &list, base, vm.s().p.adopts != 0) };
         vm.s().temps.truncate(base);
         Ok((abi::reference(r), at))
     }
@@ -577,7 +577,7 @@ impl<U: Unit> Parser<U> {
             }
         }
         let names = self.names(state);
-        let r = object::build(vm, &names, base);
+        let r = object::build(vm, &names, base, vm.s().p.adopts != 0);
         if let How::New = self.m.states[state as usize].form {
             self.m.states[state as usize].form = How::Slow;
             let plain = names.iter().all(|&n| text::view(vm, n).iter().all(|c| (0x20..0x100).contains(&c) && c != 0x22 && c != 0x5C));

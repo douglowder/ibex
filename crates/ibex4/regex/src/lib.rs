@@ -11,7 +11,7 @@ mod set;
 
 pub use parse::{Flags, Names};
 pub use run::Matcher;
-pub use scan::{Scan, marks_of};
+pub use scan::{Scan, Wide, marks_of};
 pub use set::Set;
 /// What the compiler needs to turn a pattern into machine code.
 pub mod tree {
@@ -60,7 +60,7 @@ pub struct Regex {
     /// It can only match at the very start.
     pub(crate) anchored: bool,
     /// Where the program has machine code for it, or 0.
-    pub native: usize,
+    pub native: [usize; 2],
 }
 
 impl Regex {

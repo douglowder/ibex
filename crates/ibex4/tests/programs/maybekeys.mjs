@@ -25,3 +25,24 @@ const n = [1]; n[-1] = 'minus'; n['1.5'] = 'half'; show(n['-1'], n[-1], n[1.5], 
 const throws = (f) => { try { return f(); } catch (e) { return `${e.name}: ${e.message}`; } }; const gone = (x) => (x > 5 ? [1] : undefined);
 show(throws(() => gone(1)[at(9)]), throws(() => { gone(1)[at(1)] = 5; }), throws(() => gone(6)[at(1)]), throws(() => gone(6)[at(9)]));
 show('abc'[at(9)], 'abc'[at(1)], 'length' in list, throws(() => 'abc'[name(3)]), throws(() => list[name(1)]));
+{
+  const hide = (x) => (Date.now() > 0 ? x : 0);
+  class A { constructor(k) { this.set(k); this.a = 1; } set(k) { this[k] = "text"; } }
+  const x = new A(hide("b"));
+  x.set(hide("a"));
+  console.log(x.a, typeof x.a, x.b);
+  // What a constructor adds only sometimes comes before what it always adds.
+  class P { constructor(z) { if (z) this.first = 1; this.second = 2; } }
+  class Q { constructor(z) { if (z) this.first = "q"; this.second = [z]; this.third = 3; } }
+  for (const o of [new P(hide(1)), new P(hide(0)), new Q(hide(1)), new Q(hide(0))]) {
+    o.last = 4;
+    if (o.first === undefined) o.first = 9;
+    console.log(Object.keys(o).join(), JSON.stringify(o));
+    for (const k in o) console.log(k);
+  }
+  const e = new Error("a");
+  delete e.message;
+  console.log(Object.keys(e).join(), e.message === "", "message" in e, e.hasOwnProperty("message"));
+  e.message = "b";
+  console.log(Object.keys(e).join(), e.message, e.hasOwnProperty("message"), JSON.stringify(e));
+}

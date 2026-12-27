@@ -1,12 +1,14 @@
 # LLP 0038: Ibex4, a whole-program native JavaScript system
 
 **Type:** RFC
-**Status:** Accepted (Charlie Cheever, 2026-12-21)
+**Status:** Accepted (Charlie Cheever, 2026-12-21). Stopped on 2026-12-26 ([section 15](#15-decisions)).
 **Systems:** Compiler, AOT, VM, Heap, GC, Seam, Capabilities, Standalone
 **Author:** Claude, for Charlie Cheever
 **Implementer:** Claude, starting 2026-12-21. Others may build it too ([section 13.1](#131-building-it-more-than-once)).
 **Date:** 2026-12-21
-**Revised:** 2026-12-21 with the owner's decisions ([section 15](#15-decisions))
+**Revised:** 2026-12-21 with the owner's decisions ([section 15](#15-decisions)). 2026-12-22 with what the
+first build changed and measured ([section 13.2](#132-where-stage-0-stands)). 2026-12-26 with the results
+of stage 1 ([section 13.3](#133-where-stage-1-stands)) and the decision to stop.
 **Related:** LLP 0004, LLP 0006.005, LLP 0007, LLP 0037, LLP 0037.000.000, LLP 0038.000, LLP 0038.001, LLP 0038.002
 
 ## 1. Summary
@@ -115,8 +117,8 @@ This has useful consequences:
 
 - **No inline caches.** There is no per-site state to fill, miss or patch, and startup is as fast
   as warm code.
-- **A missing property is fast.** Each shape has a 32-bit mask of names that aren't at home. If the
-  home holds another name and the mask doesn't include this one, the property is absent.
+- **A missing property is fast.** Each shape records whether its table lists everything the object
+  has. If it does and the home holds another name, the property is absent.
 - **`JSON.parse` results are ordinary.** They use the same homes, so parsed data reads as fast as
   the program's own objects. Bun's documentation advises copying it instead.
 - **Dynamic code hurts only what it touches.** A computed write or `delete` changes that object's
@@ -133,34 +135,46 @@ scored them on recorded runs ([details](0038.001-where-bun-aot-can-be-beaten.res
 The worst was the TypeScript compiler. A field stays away from home if its home would waste more than
 16 bytes.
 
-**Methods** work the same way. The shape's table holds the method's name and code entry, so a call
-on an unknown class is a check and an indirect call. If a program modifies a class prototype at run
-time, the runtime edits those tables. No code changes.
+**Methods** are on the prototype, which is part of the shape. Where the class isn't certain, a call
+compares that prototype with the few that the compiler knows, and calls the method directly. It
+doesn't matter how many shapes the class has. Programs that change a built-in prototype are refused.
 
 **Surprises.** If a field typed `i32` receives a string, that object switches to a shape that
 stores the field away from home. The program stays correct, and only that object gets slower.
 
-**Unusual objects** have no homes: proxies, accessors, and objects with very many or computed keys.
-Their reads go straight to the general path. Large computed-key objects become ordered hash tables.
+**Unusual objects** have no homes: proxies, and objects with very many or computed keys. Their reads go
+straight to the general path. If the compiler sees that an object is filled under computed keys, it's an
+ordered hash table from the start, which compiled code searches itself. A getter or setter that the
+compiler can identify is called directly.
+
+**Private names** (`#x`) and `Symbol.iterator` are names that no text equals. They have homes like any
+other.
 
 ### 4.3 Arrays
 
 An array is a 16-byte object pointing at its elements. Elements are stored as `f64`, `i32`, 32-bit
 references or untyped values. A read checks the kind and the bounds, and tests for holes unless the
-compiler has ruled them out.
+compiler has ruled them out. A frozen array has an object attached that says so. Compiled code looks
+for one only where an array may be frozen, so other programs pay nothing.
 
 ### 4.4 Strings
 
-Strings take 13% of Bun's time, and up to 31% in one application. Four measures address that:
+Strings take 13% of Bun's time, and up to 31% in one application. Six measures address that:
 
 - **Atoms.** Constant strings and property names have a number. Comparing two atoms compares
   numbers, and a `switch` on atoms is a jump table.
 - **Short comparisons inline.** A dynamic string is compared with a constant by length and first
   eight bytes before anything is called.
 - **Borrowed slices.** A slice that doesn't outlive its source is a pointer and a length. Measured
-  on a tokenizer: 0.59× Bun's time, or 0.80× when every slice is copied.
+  on a tokenizer: 0.59× Bun's time, or 0.80× when every slice is copied. So far this covers slices
+  that are only compared or measured, and the groups of a match that are only read.
 - **Builders.** `out += piece` in a loop appends to one growing buffer when nothing else sees the
   intermediate strings. Otherwise it builds a rope, as today.
+- **Short texts in registers.** `${x},${y}` with up to 15 characters is put together in two registers. It
+  becomes an object only where something needs one, which a lookup that finds its key doesn't. Made by
+  calls, such texts were 9–13 times slower than in Bun.
+- **Shared ends.** The rest of a long string refers to the original's characters if it's at least an
+  eighth as long. Cutting pieces off the front would copy everything each time otherwise.
 
 ## 5. Memory
 
@@ -182,6 +196,8 @@ non-moving prototype beat a copying one on both.
 it 15% faster. Ibex4 may therefore compact between turns, when no native frame or Rust scope can
 hold a reference.
 
+**Not built yet:** exact collection between turns, and compaction.
+
 **One hazard needs a rule.** An optimizer may keep only a pointer past the end of an object and drop
 the original. The compiler must keep the original reference alive across every call that can
 collect. Tests run every build with a collection at each opportunity.
@@ -193,7 +209,7 @@ collect. Tests run every build with a collection at each opportunity.
 | Arguments | guest register file in memory | machine registers, untagged when the type is known |
 | Frames | a 64-byte `CallFrame` beside the native one | the native frame |
 | Exceptions | status code, then state reloads | nothing until one is thrown, then a table finds the handler |
-| Interrupts | fuel count on calls and loops | one load and branch per loop |
+| Interrupts | fuel count on calls and loops | one load and branch per turn, none in loops that count to an end |
 | Stack depth | counter, limited to 256 | stack-pointer check, only on recursion and unknown calls |
 | Failed assumption | exit, or slow helper with reloads | general code for that operation, then continue |
 
@@ -204,7 +220,8 @@ collect. Tests run every build with a collection at each opportunity.
   frames as they are.
 - **Async functions and generators.** These become state machines that save only live, typed
   variables. When the compiler sees both producer and consumer, it removes the state machine. Bun
-  does this already, so Ibex4 must match it.
+  does this already, so Ibex4 must match it. A function that is awaited at once goes on without a
+  trip through the queue if nothing else is waiting there, because then nobody can tell.
 - **Stack traces.** These come from a table that maps return addresses to source positions, which
   costs nothing until an error is created.
 
@@ -225,6 +242,11 @@ collect. Tests run every build with a collection at each opportunity.
 - **Size budget.** Hot code is optimized for speed and most code for size. Code that runs once,
   such as module setup, is evaluated at build time where possible
   ([section 11](#11-size-and-startup)).
+
+**When types can't be told apart.** Making objects of a class from parsed JSON, as PostCSS's `fromJSON`
+does, would let any value into any property. If the analysis fails because of that, it assumes that the text
+holds only what the program itself puts into such objects. The runtime checks each one, and the program
+stops if that's wrong. The build prints a note with the line.
 
 **Performance must not depend on proofs.** In the ten applications Bun looks up 44% of property
 sites by name, and can't prove 51% of call sites. In Bun, a proof saves over half the time of the
@@ -277,9 +299,12 @@ Most of these come from LLP 0037.000.000:
 
 ## 8. Built-ins
 
-Simple ones, such as array callbacks, are written in TypeScript and inlined. The rest are Rust. A
-built-in is linked only if the program can reach it. JSON, regular expressions and `Map` need to
-get about twice as fast just to match Bun, which is separate work.
+Simple ones, such as array callbacks, are written in JavaScript. Each call gets its own copy, which is
+typed and inlined. The rest are Rust. A built-in is linked only if the program can reach it.
+
+**Regular expressions** that are known at build time become machine code, which goes back by jumping.
+An interpreter runs the others, as well as backreferences, and patterns with the `u` or `v` flag on text
+with characters beyond Latin-1.
 
 ## 9. Capability security
 
@@ -356,7 +381,7 @@ doesn't move, so references within a turn become safe. Nothing may be kept acros
 
 ## 12. Correctness
 
-Each program is built five ways, and all five must behave identically:
+Each program is built several ways, and all must behave identically:
 
 1. as normally compiled
 2. with type annotations erased
@@ -364,13 +389,22 @@ Each program is built five ways, and all five must behave identically:
 4. with every proof checked at run time
 5. with homes shuffled
 
-**Planted faults** show that the tests can catch what they claim to. Test builds drop a write barrier,
-skip a root, swap two registers or repeat an effect. Each one must make a test fail.
-
 Bun's CI runs [the first four on 23,244 programs](https://bun.com/blog/bun-v1.5), and the method suits
 this design. Shuffling homes catches code that assumes an offset it didn't check. Added to that are
 test262, differential runs against Ibex3 and Bun, and collection at every opportunity. The full set
 runs nightly, because `NOT-DOING.md` rules out blocking checks over 60 seconds.
+
+**What runs now.** The compiler doesn't use annotations or predictions yet, so the second and third have
+nothing to test. Shuffled homes aren't built yet. `cargo test` in `crates/ibex4` runs every program five
+ways and compares each with Node: as usual, collecting at every allocation, checking the whole heap at
+every collection, with all optimizations off, and with every type checked while the program runs.
+
+**Planted faults** show that the tests can catch what they claim to. `tests/faults.mjs` breaks the
+compiler or the runtime in one place at a time: it drops a write barrier, skips a root, swaps two
+registers or repeats an effect. Each one must make a test fail.
+
+**Tests aren't enough.** Random programs compared with Node, and small ordinary programs that the compiler
+had never seen, found most of the wrong answers in the first build.
 
 ## 13. Stages and gates
 
@@ -393,7 +427,8 @@ strings and varied objects, and Hono is mostly property lookups. If it misses it
 rounds of fixes, stop, and keep the parts that help Ibex3 anyway: homes, atoms and the collector.
 
 **Programs it can't compile yet are refused at build time.** Until stage 3, an unsupported feature is
-an error that names the line. It never becomes a wrong answer.
+an error that names the line. If only some values that reach a line lack something, the program stops
+when one does, and can't catch that. It never becomes a wrong answer.
 
 ### 13.1 Building it more than once
 
@@ -404,6 +439,102 @@ Astra and Neon may build this RFC too. For the results to compare:
 - `bench/ibex4/run.sh race` judges them all, with the same inputs on the same machine.
 - Nobody reads another version until both have been measured at the same stage.
 - A change to this RFC applies to everyone.
+
+### 13.2 Where stage 0 stands
+
+Measured on 2026-12-22 on one M1 Max that other work kept busy, against Bun 1.5.0's `--compile --aot`.
+Every figure is our time divided by Bun's: the geometric mean over programs, after 200 ms of warm-up for
+the sets of small programs.
+
+| Programs | Median of 20 paired rounds [95%] | Fastest rounds |
+|---|---:|---:|
+| `kernels.mjs`, which the compiler was tuned on | 0.63 [0.62, 0.64] | 0.64 |
+| `dynamic.mjs`, likewise | 0.46 [0.46, 0.46] | 0.46 |
+| **22 unseen programs, compiler frozen first** | **0.77 [0.70, 0.81]** | **0.83** |
+| 113 programs in five sets, after work on them | 0.60–0.81 | 0.66–0.84 |
+| Async code | 1.10 [1.10, 1.10] | 1.10 |
+
+**Read the fastest rounds.** On a busy machine a process sometimes runs on a slow core, which moves the
+medians. So small unseen programs just reach the goal's 0.83. No application had been tried then.
+
+**Unseen programs used to be much worse.** At first contact, my own four sets took 2.11, 1.30, 1.40 and
+0.90 times as long as in Bun. A set by an agent that didn't know the compiler took 1.62 times as long. It
+had one wrong answer, and two programs that took 392 and 18 times as long. The 22 above are the next such
+set, which had neither.
+
+**Against the gate.** Every kernel gives Node's answers, and the mean is below Bun's. Against the
+hand-tuned C the kernels take 0.58–0.99 times as long. Only a C tokenizer that points into its input
+instead of making strings is further ahead, at 1.24.
+
+**What it refuses.** Of the 48 programs in the last two sets, 8 don't compile: two each for `Date`,
+`BigInt` and async generators, one for `DataView`, and one for a Unicode property in a pattern. A program
+is one file without imports, and its classes are at the top level.
+
+**Wrong answers.** After the freeze, random programs found one more, about properties that an error loses
+and gets back. About 7,000 small cases on the presence and order of properties, written because of it,
+found two more. Then about 75,000 cases put some 60 kinds of values into 543 forms of expressions, and
+compared results, side effects and turns of the job queue with Node. They found about 15 wrong results,
+most of them about the order of side effects or a missing exception, and five stops with an internal
+error. All are fixed. Two differences are left on purpose: `sort` without a function converts each element
+once, and messages name a function instead of quoting its source.
+
+**Size, startup and memory.** Hello world is 0.31 MB against Bun's 53 MB, and starts in 5.1 million
+cycles against 26.4 million. Peak memory is 0.38–0.93× Bun's on four sets, 0.67× on average, which misses
+the target of 0.6×. Building takes 0.6–1.6 times Bun's CPU time, about a second at most.
+
+**Work that grows faster than its input** doesn't show in small programs. So 143 operations on text,
+arrays and tables were also timed at three sizes, up to 64 times as large as the smallest.
+
+**Not built:** annotations and profiles, modules, x86-64, and the parts of the collector that
+[section 5](#5-memory) names.
+
+### 13.3 Where stage 1 stands
+
+Measured on 2026-12-26 on the same M1 Max, still busy, against Bun's canary `f4d77acea`. The three rounds
+of fixes are used up. After the third the compiler was frozen. Only then were fresh inputs made for the
+three applications, and nine new programs opened. An agent that didn't know the compiler had written those
+with the same three libraries. Figures are our time divided by Bun's over the last 10 of 30 calls, in 32
+paired rounds, as geometric means over the programs. The last column takes each of those calls at its
+fastest over all rounds.
+
+| Programs | Hono | PostCSS | Spatial | Mean [95%] | Mean of fastest calls |
+|---|---:|---:|---:|---:|---:|
+| The gate | 0.95 | 0.95 | 0.95 | 0.85 | |
+| The applications as given | 0.47 | 0.34 | 0.83 | 0.51 | 0.67 |
+| **With three fresh inputs each** | 0.64 | 0.63 | 0.62 | **0.63 [0.54, 0.69]** | **0.77** |
+| Nine new programs | 0.87 | 0.77 | 0.90 | 0.84 [0.81, 0.85] | 0.88 |
+
+**The gate is met on arm64.** Read the fastest calls here too, because Bun's medians suffer more on a busy
+machine than ours. By those, the fresh inputs take 0.71, 0.78 and 0.84 times as long as in Bun, and none of
+the nine takes more than 0.90. x86-64 isn't built.
+
+**New programs aren't reliably faster.** Three of the nine are slower than in Bun, by 6–24%. Two spend
+much of their time on properties whose names are known only at run time, from parsed JSON, `Object.entries`
+and spreads. That still goes through the runtime. The third is an R-tree whose compiled code runs 1.7
+times as many instructions as Bun's. At first contact, one of three new programs didn't compile in round 1,
+one of nine in round 2, and none in round 3.
+
+**A runtime built with a profile** takes 5–11% off the Hono programs and 7–12% off the PostCSS ones, and
+nothing off Spatial. It was trained once, on five applications that use none of the three libraries, so
+nobody has to train anything per application. The nine new programs then take 0.79 on average, and 0.83 by
+fastest calls. It isn't part of the build.
+
+**All ten applications.** Eight compile unmodified and give Node's answers. By the single fastest call of
+all, they take 0.86 times as long as in Bun: Hono 0.60, MiniSearch 0.62, PostCSS 0.72, Spatial 0.86, Async SSE 0.90, React TSX
+1.06, Protocols 1.14 and React DOM 1.25. The five that stage 1 didn't work on take 0.97. Stage 2 asks for
+0.83, with none above 1.0. GraphQL exceeds the limit on the analysis, and Prettier needs `globalThis` as a
+value and more of `Proxy`. All races use `--stops`, which makes a missing feature stop the program when it's
+reached instead of failing the build.
+
+**Wrong answers.** Comparing with Node found about 30 more, most of them where a getter, a conversion or an
+iterator runs code while the compiler remembers an earlier read. All are fixed or refused.
+
+**Size, memory and build time.** Programs are 0.7–1.6 MB against Bun's 54–59 MB. Peak memory is 0.2–0.9 times
+Bun's for 19 of the 21 programs above, and 1.3 and 1.7 times on two large stylesheets. Building takes 1–3
+seconds of CPU time against 0.5–2.
+
+**Not built, and so not in these times:** capability checks, metering, the Rust API, modules, annotations
+and profiles, shuffled homes, and x86-64.
 
 ## 14. Risks
 
@@ -422,9 +553,6 @@ Astra and Neon may build this RFC too. For the results to compare:
 fails. The forecast doesn't change. With 96% of reads at home, the small walk takes what my central
 case assumes. At the worst program's 83%, it falls between the central and low cases.
 
-**First task:** try homes in Ibex3's C11 backend. Property reads took 17 of the 29 ns per node in its
-compiled walk, so this tests the riskiest idea in a working system before anything new is built.
-
 ## 15. Decisions
 
 Charlie Cheever decided on 2026-12-21:
@@ -439,6 +567,13 @@ Charlie Cheever decided on 2026-12-21:
 
 I dropped the first task proposed here before, which was to try homes in Ibex3's C11 backend. It
 was a way to start without choosing a plan. Stage 0 tests homes in the real design instead.
+
+On 2026-12-26 Charlie Cheever decided that Ibex4 stops if it's worse than Ibex5. It's no faster: on the
+eight applications that both compile, the single fastest call takes 0.86 and 0.84 times as long as Bun's,
+measured on different Macs. And it does less. Ibex5 also compiles GraphQL and Prettier, and
+[its figures](https://ibex-engines.expo.app) include permission checks, memory limits and time limits. So
+**Ibex4 stops here.** What it has that Ibex5 doesn't is this speed without a training run for each
+application.
 
 ## 16. What came from LLP 0037.000.000
 

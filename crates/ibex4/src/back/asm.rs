@@ -420,8 +420,11 @@ impl Asm {
     pub fn csel(&mut self, wide: bool, d: Reg, n: Reg, m: Reg, c: C) {
         self.r3(0x1A800000 | (c as u32) << 12, wide, d, n, m);
     }
+    pub fn csinc(&mut self, wide: bool, d: Reg, n: Reg, m: Reg, c: C) {
+        self.r3(0x1A800400 | (c as u32) << 12, wide, d, n, m);
+    }
     pub fn cset(&mut self, d: Reg, c: C) {
-        self.r3(0x1A800400 | (c.not() as u32) << 12, false, d, ZR, ZR);
+        self.csinc(false, d, ZR, ZR, c.not());
     }
 
     // ----- floating point -----
@@ -566,6 +569,8 @@ pub enum Logic {
 }
 pub const FMOV_DX: u32 = 0x9E670000;
 pub const FMOV_XD: u32 = 0x9E660000;
+pub const FMOV_SW: u32 = 0x1E270000;
+pub const FMOV_WS: u32 = 0x1E260000;
 pub const SCVTF_W: u32 = 0x1E620000;
 pub const SCVTF_X: u32 = 0x9E620000;
 pub const FCVTZS_W: u32 = 0x1E780000;
@@ -610,6 +615,7 @@ mod tests {
         });
         t(&mut a, "ccmp x1,x2,#4,lt\nccmp w1,#9,#0,hi\nccmn x3,#2,#8,eq\nfccmp d1,d2,#2,mi", &|a| { a.ccmp(true, 1, 2, 4, C::Lt); a.ccmpk(false, 1, 9, 0, C::Hi); a.ccmpk(true, 3, -2, 8, C::Eq); a.fccmp(1, 2, 2, C::Mi) });
         t(&mut a, "csel x1,x2,x3,lt\ncset w1,hs", &|a| { a.csel(true, 1, 2, 3, C::Lt); a.cset(1, C::Hs) });
+        t(&mut a, "csinc x9,x14,x9,ne\ncsinc w4,wzr,w5,eq", &|a| { a.csinc(true, 9, 14, 9, C::Ne); a.csinc(false, 4, ZR, 5, C::Eq) });
         t(&mut a, "fadd d1,d2,d3\nfsub d1,d2,d3\nfmul d1,d2,d3\nfdiv d1,d2,d3\nfmin d1,d2,d3\nfmax d1,d2,d3", &|a| {
             for o in [Fpu::Add, Fpu::Sub, Fpu::Mul, Fpu::Div, Fpu::Min, Fpu::Max] { a.fpu(o, 1, 2, 3) }
         });
@@ -627,8 +633,8 @@ mod tests {
         t(&mut a, "fcmp d1,d2\nfcmp d1,#0.0\nfcsel d1,d2,d3,mi\nmovi d1,#0\nfmov d1,#0.5\nfmov d1,#-31.0\nfmov d2,#1.0", &|a| {
             a.fcmp(1, 2); a.fcmp0(1); a.fcsel(1, 2, 3, C::Mi); a.fconst(1, 0.0); a.fconst(1, 0.5); a.fconst(1, -31.0); a.fconst(2, 1.0)
         });
-        t(&mut a, "fmov d1,x2\nfmov x1,d2\nscvtf d1,w2\nscvtf d1,x2\nfcvtzs w1,d2\nfcvtzs x1,d2\nfjcvtzs w1,d2\nfcvt s1,d2\nfcvt d1,s2", &|a| {
-            for o in [FMOV_DX, FMOV_XD, SCVTF_W, SCVTF_X, FCVTZS_W, FCVTZS_X, FJCVTZS, FCVT_SD, FCVT_DS] { a.conv(o, 1, 2) }
+        t(&mut a, "fmov d1,x2\nfmov x1,d2\nscvtf d1,w2\nscvtf d1,x2\nfcvtzs w1,d2\nfcvtzs x1,d2\nfjcvtzs w1,d2\nfcvt s1,d2\nfcvt d1,s2\nfmov s1,w2\nfmov w1,s2", &|a| {
+            for o in [FMOV_DX, FMOV_XD, SCVTF_W, SCVTF_X, FCVTZS_W, FCVTZS_X, FJCVTZS, FCVT_SD, FCVT_DS, FMOV_SW, FMOV_WS] { a.conv(o, 1, 2) }
         });
         for (s, n, r) in [(Sz::I8, "sb", "w"), (Sz::U8, "b", "w"), (Sz::I16, "sh", "w"), (Sz::U16, "h", "w"), (Sz::W, "", "w"), (Sz::X, "", "x"), (Sz::S, "", "s"), (Sz::D, "", "d"), (Sz::Q, "", "q")] {
             let k = 1 << s.log2();

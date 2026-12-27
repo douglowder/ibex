@@ -1,5 +1,6 @@
 //! Where each variable lives: a register, a global slot, or a cell shared with closures.
 
+use super::once::Runs;
 use super::{GlobalInfo, Program};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
@@ -24,19 +25,22 @@ pub struct Scopes {
     owner: Vec<u32>,
     /// Where each variable's declaration ends, and whether reading it earlier in the text is an error.
     ready: Vec<(u32, bool)>,
+    sooner: FxHashMap<SymbolId, Vec<(u32, u32)>>,
     /// Is a captured variable's cell made only when its declaration runs, because nothing looks for it earlier?
     late: Vec<bool>,
     /// Is a variable declared in a `switch`? Then its declaration may never run, wherever it stands in the text.
     switched: Vec<bool>,
     /// The function that is all a variable ever holds. In there, the variable means the function that is running.
     itself: Vec<Option<u32>>,
+    /// Parameters that a `var` repeats, which functions among the default values know. Those don't see the `var`.
+    pub twice: FxHashSet<SymbolId>,
     /// Assignments by position, to find what a `try` block changes.
     pub writes: Vec<(u32, SymbolId)>,
     pub symbols_in: FxHashMap<u32, Vec<SymbolId>>,
 }
 
 /// The function whose variables a scope's variables belong to, as that function's scope number.
-fn owner(s: &Scoping, mut id: ScopeId) -> u32 {
+pub(super) fn owner(s: &Scoping, mut id: ScopeId) -> u32 {
     loop {
         let f = s.scope_flags(id);
         if f.intersects(ScopeFlags::Function | ScopeFlags::ClassStaticBlock) {
@@ -53,9 +57,15 @@ fn owner(s: &Scoping, mut id: ScopeId) -> u32 {
 struct Facts {
     at: FxHashMap<ReferenceId, u32>,
     params: FxHashSet<SymbolId>,
+    /// Functions among the default values of parameters.
+    among: FxHashSet<u32>,
+    in_params: bool,
     /// For each function scope: where its closure is made. A declaration is made when its block is entered.
     made: FxHashMap<u32, u32>,
+    /// Where a variable has its value: nowhere before this, and not in these places, which run before that although they
+    /// come after it in the text.
     ready: FxHashMap<SymbolId, u32>,
+    sooner: FxHashMap<SymbolId, Vec<(u32, u32)>>,
     /// Which function a variable is declared with, and how many declarations it has.
     with: FxHashMap<SymbolId, u32>,
     times: FxHashMap<SymbolId, u32>,
@@ -71,15 +81,43 @@ struct Facts {
     fields: FxHashMap<ReferenceId, u32>,
 }
 impl Facts {
+    /// Notes where the names in a pattern have their values: each one right after its own part.
+    fn bound(&mut self, p: &BindingPattern, sooner: &mut Vec<(u32, u32)>) {
+        match p {
+            BindingPattern::BindingIdentifier(i) => self.bound_at(i, i.span.end, sooner),
+            BindingPattern::AssignmentPattern(a) => match &a.left {
+                BindingPattern::BindingIdentifier(i) => self.bound_at(i, a.span.end, sooner),
+                inner => {
+                    sooner.push((a.right.span().start, a.right.span().end));
+                    self.bound(inner, sooner);
+                    sooner.pop();
+                }
+            },
+            BindingPattern::ObjectPattern(o) => {
+                o.properties.iter().for_each(|p| self.bound(&p.value, sooner));
+                o.rest.iter().for_each(|r| self.bound(&r.argument, sooner));
+            }
+            BindingPattern::ArrayPattern(a) => {
+                a.elements.iter().flatten().for_each(|e| self.bound(e, sooner));
+                a.rest.iter().for_each(|r| self.bound(&r.argument, sooner));
+            }
+        }
+    }
+    fn bound_at(&mut self, i: &BindingIdentifier, at: u32, sooner: &[(u32, u32)]) {
+        self.ready.insert(i.symbol_id(), at);
+        if !sooner.is_empty() {
+            self.sooner.insert(i.symbol_id(), sooner.to_vec());
+        }
+    }
     fn in_loop(&mut self, walk: impl FnOnce(&mut Self)) {
         self.loops += 1;
         walk(self);
         self.loops -= 1;
     }
     fn in_function(&mut self, walk: impl FnOnce(&mut Self)) {
-        let field = self.field.take();
+        let (field, params) = (self.field.take(), std::mem::take(&mut self.in_params));
         walk(self);
-        self.field = field;
+        (self.field, self.in_params) = (field, params);
     }
 }
 impl<'a> Visit<'a> for Facts {
@@ -87,6 +125,11 @@ impl<'a> Visit<'a> for Facts {
         if self.loops > 0 {
             self.turns.extend(id.get().map(|s| s.index() as u32));
         }
+    }
+    fn visit_formal_parameters(&mut self, p: &FormalParameters<'a>) {
+        let above = std::mem::replace(&mut self.in_params, true);
+        walk::walk_formal_parameters(self, p);
+        self.in_params = above;
     }
     fn visit_for_statement(&mut self, f: &ForStatement<'a>) {
         self.in_loop(|s| walk::walk_for_statement(s, f));
@@ -118,6 +161,7 @@ impl<'a> Visit<'a> for Facts {
     }
     fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
         if let Some(s) = f.scope_id.get() {
+            self.among.extend(self.in_params.then_some(s.index() as u32));
             self.made.insert(s.index() as u32, if f.is_declaration() { 0 } else { f.span.start });
             if let Some(id) = f.id.as_ref().filter(|_| f.is_declaration()) {
                 self.with.insert(id.symbol_id(), s.index() as u32);
@@ -127,13 +171,15 @@ impl<'a> Visit<'a> for Facts {
     }
     fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
         if let Some(s) = f.scope_id.get() {
+            self.among.extend(self.in_params.then_some(s.index() as u32));
             self.made.insert(s.index() as u32, f.span.start);
         }
         self.in_function(|s| walk::walk_arrow_function_expression(s, f));
     }
     fn visit_variable_declarator(&mut self, d: &VariableDeclarator<'a>) {
-        for id in d.id.get_binding_identifiers() {
-            self.ready.insert(id.symbol_id(), d.span.end);
+        match d.id.get_binding_identifier() {
+            Some(id) => drop(self.ready.insert(id.symbol_id(), d.span.end)),
+            None => self.bound(&d.id, &mut d.init.iter().map(|x| (x.span().start, x.span().end)).collect()),
         }
         let f = match d.init.as_ref().map(|x| x.get_inner_expression()) {
             Some(Expression::ArrowFunctionExpression(f)) => f.scope_id.get(),
@@ -168,9 +214,10 @@ impl<'a> Visit<'a> for Facts {
         self.in_function(|s| walk::walk_static_block(s, b));
     }
     fn visit_formal_parameter(&mut self, p: &FormalParameter<'a>) {
-        for id in p.pattern.get_binding_identifiers() {
-            self.ready.insert(id.symbol_id(), p.span().end);
-            self.params.insert(id.symbol_id());
+        self.params.extend(p.pattern.get_binding_identifiers().iter().map(|id| id.symbol_id()));
+        match p.pattern.get_binding_identifier() {
+            Some(id) => drop(self.ready.insert(id.symbol_id(), p.span().end)),
+            None => self.bound(&p.pattern, &mut p.initializer.iter().map(|x| (x.span().start, x.span().end)).collect()),
         }
         walk::walk_formal_parameter(self, p);
     }
@@ -178,11 +225,12 @@ impl<'a> Visit<'a> for Facts {
 use oxc_ast::ast::Class as Class_;
 
 impl Scopes {
-    pub fn new(program: &oxc_ast::ast::Program, s: &Scoping, p: &mut Program) -> Scopes {
+    pub fn new(program: &oxc_ast::ast::Program, s: &Scoping, p: &mut Program, runs: &Runs) -> Scopes {
         let mut facts = Facts::default();
         facts.visit_program(program);
-        let root = s.root_scope_id().index() as u32;
-        let mut out = Scopes { class: vec![], owner: vec![], ready: vec![], late: vec![], switched: vec![], itself: vec![], writes: vec![], symbols_in: Default::default() };
+        // Functions whose variables exist once.
+        let mut once: FxHashMap<u32, bool> = Default::default();
+        let mut out = Scopes { class: vec![], owner: vec![], ready: vec![], sooner: std::mem::take(&mut facts.sooner), late: vec![], switched: vec![], itself: vec![], writes: vec![], twice: Default::default(), symbols_in: Default::default() };
         for id in s.symbol_ids() {
             let scope = s.symbol_scope_id(id);
             let own = owner(s, scope);
@@ -190,6 +238,8 @@ impl Scopes {
             // Declared functions exist from the start of their block, but may be made in any order.
             let declared_fn = flags.contains(SymbolFlags::Function) && !flags.contains(SymbolFlags::FunctionExpression);
             let ready = if declared_fn { 1 } else { facts.ready.get(&id).copied().unwrap_or(0) };
+            let sooner = out.sooner.get(&id);
+            let before = |at: u32| at < ready || sooner.is_some_and(|l| l.iter().any(|&(a, b)| (a..b).contains(&at)));
             let is_var = flags.contains(SymbolFlags::FunctionScopedVariable) && !facts.params.contains(&id);
             let switched = facts.switches.contains(&(scope.index() as u32));
             let (mut captured, mut early) = (false, switched);
@@ -206,7 +256,7 @@ impl Scopes {
                 let mut f = owner(s, r.scope_id());
                 if f == own {
                     if let Some(&at) = facts.fields.get(&rid) {
-                        (captured, early) = (true, early || at < ready);
+                        (captured, early) = (true, early || before(at));
                     }
                     continue;
                 }
@@ -220,12 +270,17 @@ impl Scopes {
                     continue;
                 }
                 captured = true;
-                early |= facts.made.get(&f).copied().unwrap_or(0) < ready;
+                if facts.among.contains(&f) && facts.params.contains(&id) && facts.times.get(&id) > Some(&1) {
+                    out.twice.insert(id);
+                }
+                early |= before(facts.made.get(&f).copied().unwrap_or(0));
             }
+            let lexical = flags.intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::ConstVariable | SymbolFlags::Class);
             let class = if !captured {
                 Class::Local
-            } else if own == root && !facts.turns.contains(&(scope.index() as u32)) {
-                p.globals.push(GlobalInfo { name: s.symbol_name(id).into(), constant: !written, declared: true });
+            } else if *once.entry(own).or_insert_with(|| runs.once(own)) && !facts.turns.contains(&(scope.index() as u32)) {
+                let hoisted = !lexical && !declared_fn && !facts.params.contains(&id);
+                p.globals.push(GlobalInfo { name: s.symbol_name(id).into(), constant: !written, declared: true, hoisted, scope: own });
                 Class::Global(p.globals.len() as u32 - 1)
             } else if written || early || is_var {
                 Class::Cell
@@ -236,8 +291,8 @@ impl Scopes {
             out.owner.push(own);
             out.itself.push(itself);
             out.late.push(class == Class::Cell && !early && !is_var);
-            let lexical = flags.intersects(SymbolFlags::BlockScopedVariable | SymbolFlags::ConstVariable | SymbolFlags::Class);
-            out.ready.push((ready, lexical));
+            // A parameter can't be read before it has its value either, unless a `var` or another one has the same name.
+            out.ready.push((ready, lexical || facts.params.contains(&id) && facts.times.get(&id) == Some(&1)));
             out.switched.push(switched && lexical);
             out.symbols_in.entry(scope.index() as u32).or_default().push(id);
         }
@@ -262,7 +317,7 @@ impl Scopes {
     /// Is this place in the variable's own function sure to come before its declaration has run?
     pub fn too_early(&self, s: SymbolId, pos: u32) -> bool {
         let (ready, lexical) = self.ready[s.index()];
-        lexical && pos < ready
+        lexical && (pos < ready || self.sooner.get(&s).is_some_and(|l| l.iter().any(|&(a, b)| (a..b).contains(&pos))))
     }
     pub fn lexical(&self, s: SymbolId) -> bool {
         self.ready[s.index()].1

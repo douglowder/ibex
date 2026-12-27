@@ -3,11 +3,10 @@
 use super::arrays::Elems;
 use super::objects::Way;
 use super::*;
-use crate::builtins::Bi;
 
 /// The elements of an array, as arguments.
 #[derive(Clone, Copy)]
-struct Items<'b> {
+pub(super) struct Items<'b> {
     r: V,
     p: V,
     n: V,
@@ -15,9 +14,9 @@ struct Items<'b> {
     ty: &'b Ty,
 }
 #[derive(Clone, Copy)]
-struct Args<'b> {
-    first: &'b [Arg],
-    more: Option<Items<'b>>,
+pub(super) struct Args<'b> {
+    pub first: &'b [Arg],
+    pub more: Option<Items<'b>>,
 }
 /// What says which method a call means.
 #[derive(Clone, Copy, PartialEq)]
@@ -31,11 +30,15 @@ pub(super) fn class_of(k: OKind) -> Option<&'static str> {
     Some(match k {
         OKind::Array => "Array",
         OKind::Typed(_) => "Typed",
+        OKind::Buffer => "ArrayBuffer",
         OKind::Map => "Map",
         OKind::Set => "Set",
+        OKind::WeakMap => "WeakMap",
+        OKind::WeakSet => "WeakSet",
         OKind::Promise => "Promise",
         OKind::Regex => "RegExp",
         OKind::Iter | OKind::Generator(_) => "Iterator",
+        OKind::Stream(_) => "AsyncGenerator",
         _ => return None,
     })
 }
@@ -53,7 +56,7 @@ impl<'a> Low<'a> {
         self.call_with(g, env, this, Args { first: args, more: None }, None)
     }
     /// The same, with the array for its rest parameter if that's already made.
-    fn call_with(&mut self, g: FnId, env: V, this: Arg, args: Args, rest: Option<V>) -> V {
+    pub(super) fn call_with(&mut self, g: FnId, env: V, this: Arg, args: Args, rest: Option<V>) -> V {
         let s = &self.l.sigs[g as usize];
         let mut a = vec![];
         if s.env {
@@ -68,6 +71,12 @@ impl<'a> Low<'a> {
         }
         if let (Some(_), Some(x)) = (s.rest, rest) {
             a.push(x);
+        } else if let Some((from, _)) = s.rest.filter(|_| s.counted) {
+            let from = from as i64 - args.first.len() as i64;
+            a.push(match args.more {
+                Some(m) => self.beyond(m.n, from),
+                None => self.i((-from).max(0)),
+            });
         } else if let Some((from, o)) = s.rest {
             a.push(self.rest(args, from as usize, o));
         }
@@ -102,8 +111,13 @@ impl<'a> Low<'a> {
                 s.learn(x, m.ty);
                 s.conv(x, want)
             },
-            |s| s.known(Known::Odd(abi::UNDEF), want),
+            |s| s.missing(want),
         )
+    }
+    /// How much more a number is than another that is known, or 0.
+    fn beyond(&mut self, n: V, k: i64) -> V {
+        let (more, over, zero) = (self.aluk(Alu::Sub, n, k), self.cmpk(Cc::Gt, n, k), self.i(0));
+        self.sel(over, more, zero)
     }
     /// The array for a rest parameter.
     fn rest(&mut self, args: Args, from: usize, o: Obj) -> V {
@@ -143,7 +157,7 @@ impl<'a> Low<'a> {
         self.call_any(callee, this, Args { first: args, more: None }, want, None)
     }
     /// The same. `at` is the instruction that makes the call, unless a built-in does.
-    fn call_any(&mut self, callee: V, this: Arg, args: Args, want: Rep, at: Option<V>) -> V {
+    pub(super) fn call_any(&mut self, callee: V, this: Arg, args: Args, want: Rep, at: Option<V>) -> V {
         self.apart(callee, want, |s, b| s.call_built(b, this, args, want, at), |s| s.call_ours(callee, this, args, want))
     }
     /// Calls a value that can be a built-in function, among other things. Each built-in gets a branch of its own, and
@@ -198,6 +212,14 @@ impl<'a> Low<'a> {
     /// Calls a built-in with arguments that can come from anywhere. The arrays that it makes hold what the types of `at`
     /// say, or anything when it's called as a value.
     fn call_built(&mut self, b: Bi, this: Arg, args: Args, want: Rep, at: Option<V>) -> V {
+        let mut x = NONE;
+        self.calling(b, |s| x = s.call_generally(b, this, args, want, at));
+        x
+    }
+    pub(super) fn call_generally(&mut self, b: Bi, this: Arg, args: Args, want: Rep, at: Option<V>) -> V {
+        if let Some(x) = self.gives_proxy(b, this, args, want, at) {
+            return x;
+        }
         let name = b.name();
         if let Arg::Src(x) = this {
             self.guard_call(name, x, args.first, args.more.map(|m| m.n));
@@ -205,6 +227,13 @@ impl<'a> Low<'a> {
         if let Some(x) = self.call_simple(name, this, args) {
             return if self.dead || want == Rep::None { NONE } else { self.conv(x, want) };
         }
+        if let (Some(v), "Object.create") = (at, name) {
+            let p = self.nth(args, 0, Rep::Loose);
+            if let Some(x) = self.create(v, Arg::New(p)) {
+                return if self.dead || want == Rep::None { NONE } else { self.conv(x, want) };
+            }
+        }
+        self.need_receiver(b, this);
         if let (Some((i, what)), None) = (builtins::takes_function(name), args.more) {
             match args.first.get(i) {
                 Some(&Arg::Src(f)) => self.need_function(Some(f), what),
@@ -323,6 +352,8 @@ impl<'a> Low<'a> {
     }
     /// Calls a value that isn't a built-in function.
     fn call_ours(&mut self, callee: V, this: Arg, args: Args, want: Rep) -> V {
+        let asking = std::mem::take(&mut self.asking);
+        let code = |s: &Self, g: FnId| if asking { s.a.trap(s.f, g) } else { g };
         let t = self.ty(callee);
         let objs = self.objs(callee);
         let fns: Vec<(FnId, u32)> = objs.iter().filter_map(|&o| if let OKind::Function(g) = self.a.obj(o).kind { Some((g, self.l.shape[&o])) } else { None }).collect();
@@ -340,6 +371,7 @@ impl<'a> Low<'a> {
         }
         let mixed = fns.len() < objs.len();
         if let (&[(g, _)], false) = (&fns[..], mixed) {
+            let g = code(self, g);
             let f = if self.l.sigs[g as usize].env { self.get(callee, Rep::Ref) } else { NONE };
             let x = self.call_with(g, f, this, args, None);
             return if self.dead { NONE } else { self.conv(x, want) };
@@ -371,7 +403,7 @@ impl<'a> Low<'a> {
         }
         for ((g, _), (_, b)) in fns.into_iter().zip(to) {
             self.start(b);
-            let x = self.call_with(g, f, this, args, None);
+            let x = self.call_with(code(self, g), f, this, args, None);
             let x = if self.dead || want == Rep::None { x } else { self.conv(x, want) };
             self.arm(&mut arms, x);
         }
@@ -440,7 +472,7 @@ impl<'a> Low<'a> {
         let steady = |o: &Obj| !matches!(self.a.obj(*o).kind, OKind::Instance(_)) || self.l.stable(self.a, *o);
         if !b.may(STR) && !objs.iter().all(steady) {
             for &o in objs {
-                let (Way::Known(k @ Known::Func(_)), OKind::Proto(c)) = (self.way(o, name), self.a.obj(self.a.obj(o).proto?).kind) else { return None };
+                let (Way::Known(k @ Known::Func(_)), Root::Class(c)) = (self.way(o, name), self.l.root(self.a, o)) else { return None };
                 out.push((c, k));
             }
             out.sort_by_key(|x| x.0);
@@ -457,6 +489,8 @@ impl<'a> Low<'a> {
                 OKind::Typed(k) => (shape::TYPED + k as u32, self.own_method(Some(o), name)?),
                 OKind::Map => (shape::MAP, self.own_method(Some(o), name)?),
                 OKind::Set => (shape::SET, self.own_method(Some(o), name)?),
+                OKind::WeakMap => (shape::WEAK_MAP, self.own_method(Some(o), name)?),
+                OKind::WeakSet => (shape::WEAK_SET, self.own_method(Some(o), name)?),
                 _ => match self.way(o, name) {
                     Way::Known(k @ Known::Func(_)) if self.l.stable(self.a, o) => (self.l.shape[&o], k),
                     _ => return None,
@@ -467,21 +501,11 @@ impl<'a> Low<'a> {
         out.dedup();
         out.windows(2).all(|w| w[0].0 != w[1].0).then_some((By::Shape, out))
     }
-    /// The method of strings that a property read gives when its object is one, if it can also be something else, such as
-    /// a number.
-    pub(super) fn by_kind(&self, read: V) -> Option<Bi> {
-        let Op::GetProp(name) = *self.src.op(read) else { return None };
-        let b = self.ty(self.src.args(read)[0]);
-        if !b.may(STR) || b.drop(NULLISH).only(STR) || self.by_shape(read).is_some() || constant(self.a, self.ty(read)).is_some() {
-            return None;
-        }
-        self.own_method(None, name).and_then(|k| if let Known::Builtin(b) = k { Some(b) } else { None })
-    }
     /// The built-in method that an object, or a string, has under a name, if it can't be anything else.
     fn own_method(&self, o: Option<Obj>, name: Atom) -> Option<Known> {
         let class = match o.map(|o| self.a.obj(o)) {
             None => "String",
-            Some(x) if x.dict || x.props.get(&name).is_some_and(|p| p.exists) => return None,
+            Some(x) if self.a.is_open(o.unwrap(), name) || x.props.get(&name).is_some_and(|p| p.exists) => return None,
             Some(x) => class_of(x.kind)?,
         };
         let n = self.a.p.atoms.get(name);
@@ -503,7 +527,7 @@ impl<'a> Low<'a> {
             if matches!(x.kind, OKind::Builtin(_)) && !m.is_empty() && !matches!(class, "Function" | "Object") {
                 continue;
             }
-            let plain = class_of(x.kind).filter(|_| !x.dict && !x.props.get(&name).is_some_and(|p| p.exists));
+            let plain = class_of(x.kind).filter(|_| !self.a.is_open(o, name) && !x.props.get(&name).is_some_and(|p| p.exists));
             if plain.is_none_or(|c| c == class || class == "Object" || c == "Typed" && Bi::method(c, m) == Some(b)) {
                 out = out.join(&Ty::obj(o));
             }
@@ -529,14 +553,14 @@ impl<'a> Low<'a> {
         };
         names.strs.list().iter().map(each).collect()
     }
-    fn call(&mut self, v: V, a: &[V]) {
+    pub(super) fn call(&mut self, v: V, a: &[V]) {
         let (callee, this) = (a[0], a[1]);
         let t = self.ty(v);
-        let want = if constant(self.a, t).is_some() { Rep::None } else { rep_of(t) };
+        let want = if self.uses[v as usize] == 0 || constant(self.a, t).is_some() { Rep::None } else { rep_of(t) };
         let args: Vec<Arg> = a[2..].iter().map(|&x| Arg::Src(x)).collect();
         // Calls a built-in that was read from `this`, which says something about what `this` is.
         let read = |s: &mut Self, b: Bi| {
-            let run = |s: &mut Self| s.call_builtin(v, b, this, &a[2..]);
+            let run = |s: &mut Self| s.calling(b, |s| s.call_builtin(v, b, this, &a[2..]));
             match *s.src.op(callee) {
                 Op::GetProp(name) if s.src.args(callee)[0] == this => {
                     let t = s.having(this, name, b);
@@ -572,7 +596,7 @@ impl<'a> Low<'a> {
                         b
                     }
                 };
-                let n = if by == By::Proto { self.im.object(crate::image::Fixed::Proto(n), shape::PLAIN, 16) } else { n };
+                let n = if by == By::Proto { self.proto_object(n) } else { n };
                 to.push((n as i64, b));
             }
             let (lo, hi) = (to.iter().map(|x| x.0).min().unwrap(), to.iter().map(|x| x.0).max().unwrap());
@@ -591,19 +615,24 @@ impl<'a> Low<'a> {
             let x = self.meet(arms, want);
             return if want == Rep::None { () } else { self.set(v, x) };
         }
-        if let (Some(b), true) = (self.by_kind(callee), self.src.args(callee).first() == Some(&this)) {
+        if let (Some((what, b)), true) = (self.by_kind(callee), self.src.args(callee).first() == Some(&this)) {
             let Op::GetProp(name) = *self.src.op(callee) else { unreachable!() };
-            let (is, t) = (self.is_kind(this, STR), self.ty(this).clone());
+            let (is, x, y) = self.among(this, what, Some(name)).unwrap();
+            let read = self.val[callee as usize];
             let other = |s: &mut Self| {
-                s.get_prop(callee, this, name);
+                s.tried.push((callee, what));
+                if read == NONE {
+                    s.get_prop(callee, this, name);
+                }
                 if !s.dead {
                     s.call(v, a);
                 }
                 let x = if s.dead || want == Rep::None { NONE } else { s.get(v, want) };
-                (s.val[v as usize], s.val[callee as usize]) = (NONE, NONE);
+                (s.val[v as usize], s.val[callee as usize]) = (NONE, read);
+                s.tried.pop();
                 x
             };
-            let x = self.either(is, want, |s| s.with(this, t.keep(STR), |s| built(s, b)), |s| s.with(this, t.drop(STR), other));
+            let x = self.either(is, want, |s| s.with(this, x, |s| built(s, b)), |s| s.with(this, y, other));
             return if want == Rep::None || self.dead { () } else { self.set(v, x) };
         }
         if let (Some(ways), true) = (self.by_name(callee), self.src.args(callee).first() == Some(&this)) {
@@ -666,8 +695,14 @@ impl<'a> Low<'a> {
             Op::Class(c) => {
                 let info = &self.a.p.classes[c as usize];
                 let captures = info.ctor_caps > 0 || info.methods.iter().any(|m| m.caps > 0);
-                if !info.once || captures {
+                let parent = self.a.parents[c as usize].ty.objs.list().first();
+                if info.has_parent && parent.is_none() {
+                    let x = self.raw(a[0]);
+                    self.rt(Rt::throw_not_parent, &[x]);
+                } else if !info.once || captures {
                     self.unsupported("a class that isn't at the top level of the program");
+                } else if let Some(&p) = parent {
+                    self.parent_fits(a[0], p);
                 }
             }
             Op::New => {
@@ -746,6 +781,22 @@ impl<'a> Low<'a> {
         let used = |x: V| self.src.args(x).contains(&v);
         !flags.contains(&b'y') && self.src.blocks.iter().all(|b| b.insts.iter().all(|&x| !used(x) || fits(x)) && !b.term.uses().contains(&v))
     }
+    /// Throws unless a value is the one class that it can be.
+    fn parent_fits(&mut self, v: V, p: Obj) {
+        let t = self.ty(v);
+        if t.only(OBJ) && t.objs.list().len() == 1 {
+            return;
+        }
+        let Some(k) = constant(self.a, &Ty::obj(p)) else { return self.unsupported("extending a class that isn't at the top level of the program") };
+        let x = self.raw(v);
+        let k = self.known(k, self.out.rep(x));
+        let is = self.cmp(Cc::Eq, x, k);
+        let bad = self.unless(is, true);
+        let good = self.cur;
+        self.start(bad);
+        self.rt(Rt::throw_not_parent, &[x]);
+        self.start(good);
+    }
     /// Runs the constructor of a parent class. What its rest parameter takes may already be in an array.
     fn parent(&mut self, v: V, this: V, p: Obj, args: Args, rest: Option<V>) {
         match self.a.obj(p).kind {
@@ -771,22 +822,52 @@ impl<'a> Low<'a> {
         }
     }
     fn new_op(&mut self, v: V, a: &[V], args: Args) {
-        match constant(self.a, self.ty(a[0])) {
+        let t = self.ty(a[0]);
+        let all: Vec<Obj> = t.objs.list().iter().copied().filter(|&o| self.a.constructs(o)).collect();
+        // What else it can be is no constructor.
+        let other = !t.only(OBJ) || t.objs.any() || all.len() < t.objs.list().len();
+        let want = if constant(self.a, self.ty(v)).is_some() { Rep::None } else { rep_of(self.ty(v)) };
+        let mut arms = vec![];
+        for (i, &o) in all.iter().enumerate() {
+            let k = constant(self.a, &Ty::obj(o));
+            if !other && all.len() == 1 {
+                return self.new_known(v, o, k, a, args);
+            }
+            let next = (other || i + 1 < all.len()).then(|| {
+                let x = self.raw(a[0]);
+                let is = match (k, self.a.obj(o).kind) {
+                    (Some(k), _) => {
+                        let y = self.known(k, self.out.rep(x));
+                        self.cmp(Cc::Eq, x, y)
+                    }
+                    (_, OKind::Function(f)) => self.is_closure(x, f),
+                    _ => self.k(1, Rep::Bool), // refused below
+                };
+                self.unless(is, false)
+            });
+            self.new_known(v, o, k, a, args);
+            let x = if self.dead || want == Rep::None { NONE } else { self.get(v, want) };
+            self.val[v as usize] = NONE;
+            self.arm(&mut arms, x);
+            if let Some(b) = next {
+                self.start(b);
+            }
+        }
+        if other {
+            let (x, said) = (self.raw(a[0]), self.said());
+            self.rt(Rt::throw_not_constructor, &[x, said]);
+        }
+        let x = self.meet(arms, want);
+        if want != Rep::None && !self.dead {
+            self.set(v, x);
+        }
+    }
+    /// The same for one thing that it can be, and which is always the same object if that's `known`.
+    fn new_known(&mut self, v: V, o: Obj, known: Option<Known>, a: &[V], args: Args) {
+        match known {
+            _ if let OKind::Function(f) = self.a.obj(o).kind => self.new_plain(v, f, a[0], args),
             Some(Known::Class(c)) => {
-                let o = self.a.find_single(OKind::Instance(c)).unwrap();
-                let n = self.l.shape[&o];
-                let d = &self.l.shapes[(n - shape::FIRST) as usize];
-                let p = self.alloc(d.size, n);
-                // Every field holds something valid until the constructor fills it in.
-                for name in d.names.clone() {
-                    let h = self.l.homes[&name];
-                    let z = match h.slot.rep() {
-                        Rep::F64 => self.f(0.0),
-                        r => self.k(0, r),
-                    };
-                    self.st(h.slot.mt(), p, h.off, Alias::Field(name), z);
-                }
-                let r = self.conv(p, Rep::Ref);
+                let r = self.instance(c, None);
                 let g = self.a.p.classes[c as usize].ctor;
                 self.call_with(g, NONE, Arg::New(r), args, None);
                 if self.a.fns[g as usize].ret.ty.may(OBJ) {
@@ -794,7 +875,7 @@ impl<'a> Low<'a> {
                 }
                 self.set(v, r);
             }
-            Some(Known::Builtin(b)) => self.new_builtin(v, b, &a[1..]),
+            Some(Known::Builtin(b)) => self.calling(b, |s| s.new_builtin(v, b, &a[1..])),
             _ => self.unsupported("`new` with a class chosen at run time"),
         }
     }
@@ -826,8 +907,18 @@ pub fn wrapper(a: &Infer, l: &Layout, im: &mut Image, g: FnId) -> Func {
         cuts: Default::default(),
         texts: Default::default(),
         parts: Default::default(),
+        calling: None,
+        estimate: false,
+        intrem: false,
+        places: false,
         check: false,
         narrowed: Default::default(),
+        lists: Default::default(),
+        tried: vec![],
+        hoped: false,
+        lacking: vec![],
+        unread: Default::default(),
+        asking: false,
     };
     w.out.params = vec![Rep::Ref, Rep::Loose, Rep::Ptr, Rep::I32];
     w.out.ret = Rep::Loose;
@@ -845,6 +936,9 @@ pub fn wrapper(a: &Infer, l: &Layout, im: &mut Image, g: FnId) -> Func {
         })
         .collect();
     let rest = l.sigs[g as usize].rest.map(|(from, o)| {
+        if l.sigs[g as usize].counted {
+            return w.beyond(n, from as i64);
+        }
         let (from, s) = (w.i(from as i64), w.i(l.elem(o).array() as i64));
         w.rt(Rt::arr_args, &[args, from, n, s])
     });

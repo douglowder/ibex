@@ -38,11 +38,12 @@ pub struct Values<'a> {
     /// Narrower ranges that hold in a block and whatever it dominates.
     narrow: FxHashMap<V, SmallVec<[(B, R); 2]>>,
     orders: FxHashMap<(V, V), Order>,
+    pub intcmp: bool,
     pub b: B,
     pub out: Vec<V>,
     consts: Vec<V>,
     /// Phis made for the current block.
-    phis: Vec<V>,
+    pub phis: Vec<V>,
     mem: Mem,
     pub ends: Vec<Option<Mem>>,
     live: Vec<bool>,
@@ -55,8 +56,12 @@ pub struct Values<'a> {
 }
 
 pub fn run(f: &mut Func, facts: &Facts) {
+    simplify(f, facts, false)
+}
+
+pub fn simplify(f: &mut Func, facts: &Facts, intcmp: bool) {
     for _ in 0..4 {
-        let mut again = once(f, facts);
+        let mut again = once(f, facts, intcmp);
         f.cleanup();
         f.trivial_phis();
         again |= super::same::run(f);
@@ -67,13 +72,17 @@ pub fn run(f: &mut Func, facts: &Facts) {
     }
 }
 
-fn once(f: &mut Func, facts: &Facts) -> bool {
-    let (mut s, _) = walk(f, facts);
+fn once(f: &mut Func, facts: &Facts, intcmp: bool) -> bool {
+    let (mut s, _) = number(f, facts, intcmp);
     s.finish();
     s.changed
 }
 /// Goes through the whole function. What is known at the end of each block can be asked for before it's finished.
 pub fn walk<'a>(f: &'a mut Func, facts: &'a Facts) -> (Values<'a>, Loops) {
+    number(f, facts, false)
+}
+
+fn number<'a>(f: &'a mut Func, facts: &'a Facts, intcmp: bool) -> (Values<'a>, Loops) {
     let d = Dom::new(f);
     let loops = Loops::new(f, &d);
     let (n, nb) = (f.insts.len(), f.blocks.len());
@@ -88,6 +97,7 @@ pub fn walk<'a>(f: &'a mut Func, facts: &'a Facts) -> (Values<'a>, Loops) {
         })
         .collect();
     let mut s = Values {
+        intcmp,
         facts,
         to: (0..n as V).collect(),
         home: vec![NO_BLOCK; n],

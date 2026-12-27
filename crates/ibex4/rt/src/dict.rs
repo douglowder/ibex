@@ -9,6 +9,7 @@
 use crate::builtin;
 use crate::map;
 use crate::object;
+use crate::symbol;
 use crate::text;
 use crate::vm::*;
 use ibex4_abi::{self as abi, shape};
@@ -29,6 +30,14 @@ pub fn key_of(vm: Vm, name: R) -> V {
         None => abi::reference(name),
     }
 }
+/// Is this key the name that says what an object inherits from?
+fn is_proto(vm: Vm, k: V) -> bool {
+    is_ref(k) && !symbol::is(vm, k as R) && text::same(vm, k as R, vm.s().names.proto)
+}
+/// Is the key of an entry a symbol, which nothing lists? `State.symbolic` says whether there's any.
+pub fn symbolic(vm: Vm, e: u32) -> bool {
+    is_ref(vm.d(e)) && vm.d(e) != EMPTY && symbol::is(vm, vm.w(e))
+}
 /// The key that a value stands for, which isn't an object: turning one into text can change the dictionary.
 #[inline]
 pub fn key(vm: Vm, k: V) -> Res<V> {
@@ -38,6 +47,8 @@ pub fn key(vm: Vm, k: V) -> Res<V> {
         }
     } else if text::is(vm, k as R) {
         return Ok(key_of(vm, text::flat(vm, k as R)));
+    } else if symbol::is(vm, k as R) {
+        return Ok(k);
     }
     let s = crate::ops::to_str(vm, k)?;
     Ok(key_of(vm, text::flat(vm, s)))
@@ -65,7 +76,7 @@ pub fn has(vm: Vm, r: R, k: V) -> bool {
 /// The key that a number written as text stands for, which compiled code leaves to us.
 #[inline]
 fn number_in(vm: Vm, k: V) -> Option<V> {
-    if !is_ref(k) {
+    if !is_ref(k) || symbol::is(vm, k as R) {
         return None;
     }
     let c = text::text(vm, k as R);
@@ -88,13 +99,13 @@ pub fn there(vm: Vm, r: R, k: V, all: bool) -> bool {
 pub fn put_missed(vm: Vm, r: R, k: V, v: V) {
     match number_in(vm, k) {
         Some(n) => put(vm, r, n, v),
-        None if is_ref(k) && text::same(vm, k as R, vm.s().names.proto) => crate::sys::unsupported("changing the prototype of an object"),
+        None if is_proto(vm, k) => crate::sys::unsupported("changing the prototype of an object"),
         None => add(vm, r, k, v),
     }
 }
 /// `r[k] = v`. In an object literal, `put` does the same without a thought for what is inherited.
 pub fn assign(vm: Vm, r: R, k: V, v: V) {
-    if is_ref(k) && text::same(vm, k as R, vm.s().names.proto) && find(vm, r, k) == 0 {
+    if is_proto(vm, k) && find(vm, r, k) == 0 {
         crate::sys::unsupported("changing the prototype of an object");
     }
     put(vm, r, k, v);
@@ -110,8 +121,11 @@ pub fn put(vm: Vm, r: R, k: V, v: V) {
 }
 /// The same for a key that isn't there yet.
 pub fn add(vm: Vm, r: R, k: V, v: V) {
+    vm.s().symbolic |= is_ref(k) && symbol::is(vm, k as R);
     let old = vm.extra(r);
-    let (t, e) = map::insert_as(vm, old, k, map::hash(vm, k), true);
+    let h = map::hash(vm, k);
+    // See LLP 0038.024 §3 — the shared empty table never needs copying.
+    let (t, e) = if old == abi::NO_TABLE { map::first_entry(vm, k, h) } else { map::insert_as(vm, old, k, h, true) };
     vm.set_d(e + map::VALUE, v);
     vm.barrier(t);
     if t != old {

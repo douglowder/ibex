@@ -20,6 +20,8 @@ pub const RETURN: f64 = 2.0;
 enum What {
     Generator,
     Async,
+    /// Both: an async generator.
+    Stream,
     /// The program's own code, which has no caller to give a promise to.
     Main,
 }
@@ -35,6 +37,8 @@ struct Split<'a> {
     frame: V,
     /// What `Gen::names` starts with.
     names: [Atom; 3],
+    /// Stands for what an async generator is sent.
+    sent: Atom,
     /// The property each value is kept in.
     kept: FxHashMap<V, Atom>,
     /// The program's own code runs once, so it keeps things in global variables instead.
@@ -44,18 +48,27 @@ struct Split<'a> {
 pub fn run(p: &mut Program, id: FnId) {
     let number = p.fns.len() as FnId;
     let mut f = std::mem::replace(&mut p.fns[id as usize], Func::new(String::new(), FnKind::Plain));
-    let what = if id == 0 { What::Main } else if f.steps == Steps::Awaits { What::Async } else { What::Generator };
-    if what == What::Async && !f.rpo().iter().any(|&b| f.b(b).insts.iter().any(|&v| f.op(v) == &Op::Await)) {
+    let what = match f.steps {
+        _ if id == 0 => What::Main,
+        Steps::Awaits => What::Async,
+        Steps::Both => What::Stream,
+        _ => What::Generator,
+    };
+    if what == What::Async && !f.rpo().iter().any(|&b| f.b(b).insts.iter().any(|&v| matches!(f.op(v), Op::Await | Op::Next(_)))) {
         p.fns[id as usize] = settle(f);
         return;
+    }
+    if what == What::Stream {
+        super::streams::wrap(&mut f, p.thens);
     }
     let pos = f.pos;
     // The object, what is sent, and how to go on. An async function is sent what a promise had, and whether that is an
     // answer (1) or an error (2), but the first time nothing (0).
     let params: Vec<V> = (0..3).map(|i| f.inst(Op::Param(i), smallvec![], Rep::None, pos)).collect();
     let frame = params[0];
-    let mut s = Split { p, what, number, count: 0, f, frame, names: [0; 3], kept: Default::default(), globals: Default::default() };
+    let mut s = Split { p, what, number, count: 0, f, frame, names: [0; 3], sent: 0, kept: Default::default(), globals: Default::default() };
     s.names = [s.label(), s.label(), s.name()];
+    s.sent = s.label();
     let [first_name, second_name, state] = s.names;
 
     // The body, and what follows each stop, start blocks of their own.
@@ -66,13 +79,19 @@ pub fn run(p: &mut Program, id: FnId) {
         cuts.push((0, n));
     }
     for mut b in s.f.rpo() {
-        while let Some(i) = s.f.b(b).insts.iter().position(|&v| matches!(s.f.op(v), Op::Start | Op::Yield | Op::Await)) {
+        while let Some(i) = s.f.b(b).insts.iter().position(|&v| matches!(s.f.op(v), Op::Start | Op::Yield | Op::Await | Op::Next(_) | Op::Turn)) {
             let n = s.f.cut(b, i);
             let v = s.f.b(n).insts[0];
             let k = cuts.len() as u32;
             match s.f.op(v) {
                 Op::Start => {
                     s.f.bm(n).insts.remove(0);
+                    if what == What::Stream {
+                        // The first request is what makes it run at all, so it comes with the call.
+                        let (sent, mode) = (s.f.b(n).insts[0], s.f.b(n).insts[1]);
+                        (s.f.insts[sent as usize].op, s.f.insts[sent as usize].a) = (Op::Got(s.sent), smallvec![frame, params[1]]);
+                        (s.f.insts[mode as usize].op, s.f.insts[mode as usize].a) = (Op::Copy, smallvec![params[2]]);
+                    }
                     s.link(b, n);
                     cuts.push((b, n));
                 }
@@ -83,6 +102,18 @@ pub fn run(p: &mut Program, id: FnId) {
                     (s.f.insts[v as usize].op, s.f.insts[v as usize].a) = (Op::Copy, smallvec![params[1]]);
                     s.link(b, n);
                     cuts.push((b, n));
+                }
+                &Op::Next(ends) => {
+                    let (it, sort, pos) = (s.f.args(v)[0], s.label(), s.f.insts[v as usize].pos);
+                    s.keep_number(b, state, k);
+                    s.f.push(b, Op::Ask(sort, ends), &[frame, it], Rep::None, pos);
+                    (s.f.insts[v as usize].op, s.f.insts[v as usize].a) = (Op::Sent(sort), smallvec![frame, params[1], params[2]]);
+                    s.link(b, n);
+                    cuts.push((b, n));
+                }
+                Op::Turn => {
+                    let cut = s.turn(b, n, k, [params[1], params[2]]);
+                    cuts.push(cut);
                 }
                 _ => {
                     let cut = s.wait(b, n, k, [params[1], params[2]]);
@@ -114,6 +145,7 @@ pub fn run(p: &mut Program, id: FnId) {
                     let n = s.slot(n);
                     s.takes(n)
                 }
+                ref op @ (Op::Answer(_) | Op::Refuse) => (op.clone(), smallvec![frame, s.f.args(v)[0]]),
                 _ => continue,
             };
             (s.f.insts[v as usize].op, s.f.insts[v as usize].a) = (op, a);
@@ -134,7 +166,7 @@ pub fn run(p: &mut Program, id: FnId) {
     let mut vals: Vec<V> = [zero].into_iter().chain(held).collect();
     let mut promise = NO_BLOCK;
     match what {
-        What::Generator => {}
+        What::Generator | What::Stream => {}
         What::Async => {
             promise = first.push(early, Op::NewPromise, &[], Rep::None, pos);
             names.push(second_name);
@@ -147,7 +179,7 @@ pub fn run(p: &mut Program, id: FnId) {
     }
     let o = first.push(early, Op::Frame(names.into()), &vals, Rep::None, pos);
     let gives = match what {
-        What::Generator => o,
+        What::Generator | What::Stream => o,
         What::Async => {
             // Asked before anything the arguments' defaults do can call another function.
             let may = first.inst(Op::May, smallvec![], Rep::None, pos);
@@ -171,8 +203,9 @@ pub fn run(p: &mut Program, id: FnId) {
     let map: FxHashMap<V, V> = given.iter().map(|&v| (v, s.fetch(0, v))).collect();
     s.f.replace(&map);
 
-    // What becomes of an exception that leaves the body. The program's own code has nobody to tell.
-    let failed = (what != What::Main).then(|| s.failed());
+    // What becomes of an exception that leaves the body. The program's own code has nobody to tell, and an async
+    // generator has done so.
+    let failed = matches!(what, What::Generator | What::Async).then(|| s.failed());
     // The way back to each stop goes through every `try` around it.
     let mut points: Vec<(B, usize)> = vec![];
     let mut caught: FxHashSet<B> = Default::default();
@@ -259,9 +292,12 @@ pub fn run(p: &mut Program, id: FnId) {
 
     let mut names: Vec<Atom> = s.names.into_iter().chain(s.kept.values().copied().filter(|n| !s.globals.contains_key(n))).collect();
     names[3..].sort();
+    if what == What::Stream {
+        names.insert(3, s.sent);
+    }
     // Being told to throw or return is rare, and has a copy to itself, so that going on doesn't have to ask.
     let copies = if what == What::Generator { 2 } else { 1 };
-    let halves = Some(Arc::new(Gen { resume: number, stop: number + copies - 1, names, done, careful: careful.contains(&true), waits: what != What::Generator }));
+    let halves = Some(Arc::new(Gen { resume: number, stop: number + copies - 1, names, done, careful: careful.contains(&true), waits: what != What::Generator, stream: what == What::Stream }));
     let mut g = s.f;
     (g.nparams, g.nslots, g.kind, g.steps, g.halves) = (3, 0, FnKind::Plain, Steps::One, halves.clone());
     g.trivial_phis();
@@ -320,7 +356,7 @@ impl Split<'_> {
         let n = self.label();
         if self.what == What::Main {
             self.globals.insert(n, self.p.globals.len() as u32);
-            self.p.globals.push(GlobalInfo { name: self.p.atoms.get(n), constant: false, declared: true });
+            self.p.globals.push(GlobalInfo { name: self.p.atoms.get(n), constant: false, declared: true, hoisted: false, scope: u32::MAX });
         }
         n
     }
@@ -370,29 +406,53 @@ impl Split<'_> {
     fn wait(&mut self, b: B, n: B, k: u32, [sent, how]: [V; 2]) -> (B, B) {
         let v = self.f.b(n).insts[0];
         let (x, pos, handler) = (self.f.args(v)[0], self.f.insts[v as usize].pos, self.f.b(b).handler);
-        if self.f.b(b).insts.last() == Some(&x) && self.f.op(x) == &Op::Call {
-            self.f.direct.insert(x, how);
+        // Whether that has a `then` of its own doesn't matter if it's a promise.
+        let asks = self.f.op(x) == &Op::Call && matches!(self.f.op(self.f.args(x)[0]), Op::Builtin(b) if b.name() == "%adopt");
+        let y = if asks { self.f.args(x)[2] } else { x };
+        let mut before = self.f.b(b).insts.iter().rev().filter(|&&i| !asks || i != x && !matches!(self.f.op(i), Op::Builtin(_) | Op::Undef));
+        if before.next() == Some(&y) && self.f.op(y) == &Op::Call {
+            self.f.direct.insert(y, how);
         }
-        let [stop, ready, to] = [(); 3].map(|_| self.f.block());
-        [stop, ready, to].iter().for_each(|&x| self.f.bm(x).handler = handler);
         let r = self.f.push(b, Op::Ready, &[x, how], Rep::None, pos);
-        self.f.bm(b).term = Term::Br(r, ready, stop);
+        let [stop, ready, to] = self.fork(b, n, r, handler);
         self.keep_number(stop, self.names[2], k);
         let (sort, frame) = (self.label(), self.frame);
         self.f.push(stop, Op::Park(sort), &[frame, x], Rep::None, pos);
         let now = self.f.push(ready, Op::Settled, &[x], Rep::None, pos);
         let later = self.f.push(to, Op::Sent(sort), &[frame, sent, how], Rep::None, pos);
         (self.f.insts[v as usize].op, self.f.insts[v as usize].a) = (Op::Phi, smallvec![now, later]);
-        self.f.bm(ready).term = Term::Jmp(n);
-        self.f.bm(to).term = Term::Jmp(n);
-        (self.f.bm(ready).preds, self.f.bm(stop).preds, self.f.bm(n).preds) = (smallvec![b], smallvec![b], smallvec![ready, to]);
-        self.link(stop, to);
         (stop, to)
+    }
+    /// Goes on with whoever has waited longest for an async generator, or stops until there is somebody. Returns the
+    /// same as `wait`.
+    fn turn(&mut self, b: B, n: B, k: u32, [sent, how]: [V; 2]) -> (B, B) {
+        let (v, m) = (self.f.b(n).insts[0], self.f.b(n).insts[1]);
+        let (frame, pos, handler) = (self.frame, self.f.insts[v as usize].pos, self.f.b(b).handler);
+        let r = self.f.push(b, Op::Asked, &[frame], Rep::None, pos);
+        let [stop, ready, to] = self.fork(b, n, r, handler);
+        self.keep_number(stop, self.names[2], k);
+        let now = self.f.push(ready, Op::First(self.sent), &[frame], Rep::None, pos);
+        let mode = self.f.push(ready, Op::FirstMode, &[frame], Rep::None, pos);
+        let later = self.f.push(to, Op::Got(self.sent), &[frame, sent], Rep::None, pos);
+        (self.f.insts[v as usize].op, self.f.insts[v as usize].a) = (Op::Phi, smallvec![now, later]);
+        (self.f.insts[m as usize].op, self.f.insts[m as usize].a) = (Op::Phi, smallvec![mode, how]);
+        (stop, to)
+    }
+    /// New blocks between two: one that stops, one that is ready to go on, and one that goes on later.
+    fn fork(&mut self, b: B, n: B, ready: V, handler: Option<B>) -> [B; 3] {
+        let [stop, go, to] = [(); 3].map(|_| self.f.block());
+        [stop, go, to].iter().for_each(|&x| self.f.bm(x).handler = handler);
+        self.f.bm(b).term = Term::Br(ready, go, stop);
+        self.f.bm(go).term = Term::Jmp(n);
+        self.f.bm(to).term = Term::Jmp(n);
+        (self.f.bm(go).preds, self.f.bm(stop).preds, self.f.bm(n).preds) = (smallvec![b], smallvec![b], smallvec![go, to]);
+        self.link(stop, to);
+        [stop, go, to]
     }
     /// Returns, and tells whether that was the end. Nobody asks an async function.
     fn leave(&mut self, b: B, done: bool) {
         let pos = self.f.pos;
-        let x = self.f.push(b, if self.what == What::Async { Op::Undef } else { Op::Bool(done) }, &[], Rep::None, pos);
+        let x = self.f.push(b, if matches!(self.what, What::Async | What::Stream) { Op::Undef } else { Op::Bool(done) }, &[], Rep::None, pos);
         self.f.bm(b).term = Term::Ret(Some(x));
     }
     /// The body's end, with what it returns.
@@ -407,7 +467,7 @@ impl Split<'_> {
                 let p = self.take(b, self.names[1], pos);
                 self.f.push(b, Op::Resolve, &[p, x], Rep::None, pos);
             }
-            What::Main => {}
+            What::Main | What::Stream => {}
         }
         self.leave(b, true);
     }
@@ -429,8 +489,8 @@ impl Split<'_> {
     /// Is this easier to make again than to keep?
     fn again(&self, v: V) -> bool {
         match *self.f.op(v) {
-            Op::GetGlobal(g) => self.p.globals[g as usize].constant,
-            Op::Num(_) | Op::Str(_) | Op::Undef | Op::Null | Op::Bool(_) | Op::Empty | Op::Builtin(_) => true,
+            Op::GetGlobal(g) => self.p.globals[g as usize].constant && !self.p.globals[g as usize].hoisted,
+            Op::Num(_) | Op::Str(_) | Op::Sym(_) | Op::Undef | Op::Null | Op::Bool(_) | Op::Empty | Op::Builtin(_) => true,
             _ => false,
         }
     }
@@ -474,7 +534,7 @@ impl Split<'_> {
 }
 
 /// Blocks that can run after one, and that one.
-fn reach(f: &Func, from: B) -> Vec<B> {
+pub(super) fn reach(f: &Func, from: B) -> Vec<B> {
     let (mut out, mut work) = (vec![], vec![from]);
     while let Some(b) = work.pop() {
         if !out.contains(&b) {

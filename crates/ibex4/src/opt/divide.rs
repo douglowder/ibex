@@ -21,11 +21,30 @@ fn inverse(m: u32) -> u32 {
     (0..5).fold(m, |x, _| x.wrapping_mul(2u32.wrapping_sub(m.wrapping_mul(x))))
 }
 
-pub fn run(f: &mut Func) {
+// See LLP 0038.022 §3 — the success edge must dominate this comparison.
+fn array_index(f: &Func, d: &Dom, mut b: B, x: V) -> bool {
+    while b != 0 {
+        let p = d.idom[b as usize];
+        if p == NO_BLOCK || p == b { break; }
+        if f.b(b).preds.as_slice() == [p] && let Term::Br(c, yes, no) = f.b(p).term && yes == b && no != b {
+            let len = match *f.op(c) {
+                Op::Cmp(Cc::Hi, Rep::I32) if f.args(c)[1] == x => Some(f.args(c)[0]),
+                Op::Cmp(Cc::Lo, Rep::I32) if f.args(c)[0] == x => Some(f.args(c)[1]),
+                _ => None,
+            };
+            if len.is_some_and(|n| super::subscripts::length(f, n)) { return true; }
+        }
+        b = p;
+    }
+    false
+}
+
+pub fn run(f: &mut Func, bitrem: bool) {
+    let mut dom = None;
     let n = uses(f);
     for b in f.rpo() {
         for v in std::mem::take(&mut f.bm(b).insts) {
-            multiple(f, b, v, &n);
+            multiple(f, b, v, &n, bitrem, &mut dom);
             f.bm(b).insts.push(v);
         }
     }
@@ -40,10 +59,14 @@ pub fn run(f: &mut Func) {
 
 /// Whether `m` divides `x` can be told from `x` times the inverse of `m`: for multiples that's the quotient, and so at
 /// most the largest number divided by `m`. For all others it's more.
-fn multiple(f: &mut Func, b: B, v: V, n: &[u32]) {
-    let &Op::CmpK(c @ (Cc::Eq | Cc::Ne), Rep::I32, 0) = f.op(v) else { return };
+fn multiple(f: &mut Func, b: B, v: V, n: &[u32], bitrem: bool, dom: &mut Option<Dom>) {
+    let &Op::CmpK(c @ (Cc::Eq | Cc::Ne), Rep::I32, want) = f.op(v) else { return };
     let r = f.args(v)[0];
     let (&Op::AK(Alu::Rem, m), 1) = (f.op(r), n[r as usize]) else { return };
+    // See LLP 0038.019 §8 — a positive remainder forces a positive dividend.
+    if want != 0 && (want < 0 || want >= m || m > i32::MAX as i64 || m & 1 == 0) {
+        return;
+    }
     let (x, pos) = (f.args(r)[0], f.insts[v as usize].pos);
     let twos = m.trailing_zeros();
     let low = range(f, x, &mut 24).0;
@@ -51,13 +74,27 @@ fn multiple(f: &mut Func, b: B, v: V, n: &[u32]) {
         return;
     }
     let small = |n: u32| n as i32 as i64;
+    // The low product for 3q + r starts at 0, 0xaaaaaaab or 0x55555556, then adds q.
+    // With x below 2^30, only remainder one sets bit 31 and only two sets bit 30.
+    if bitrem && m == 3 && matches!(want, 1 | 2) && ibex4_abi::MAX_LEN <= 1 << 30
+        && f.rep(x) == Rep::I32 && !f.b(b).cold && array_index(f, dom.get_or_insert_with(|| Dom::new(f)), b, x) {
+        let q = f.push(b, Op::AK(Alu::Mul, small(inverse(3))), &[x], Rep::I32, pos);
+        let bit = f.push(b, Op::AK(Alu::And, small(1 << (32 - want))), &[q], Rep::I32, pos);
+        let test = if c == Cc::Eq { Cc::Ne } else { Cc::Eq };
+        (f.insts[v as usize].op, f.insts[v as usize].a) = (Op::CmpK(test, Rep::I32, 0), smallvec![bit]);
+        return;
+    }
     let mut e = |op: Op, x: V| f.push(b, op, &[x], Rep::I32, pos);
+    let x = if want == 0 { x } else { e(Op::AK(Alu::Add, -want), x) };
     let mut q = e(Op::AK(Alu::Mul, small(inverse(m as u32 >> twos))), x);
     let mut most = u32::MAX / m as u32;
     if twos > 0 {
         q = e(Op::AK(Alu::Ror, twos as i64), q);
     }
-    if low < 0 {
+    if want > 0 {
+        // The accepted words are exactly want + q*m through INT_MAX. Subtraction wraps in I32.
+        most = ((i32::MAX as i64 - want) / m) as u32;
+    } else if low < 0 {
         // Quotients on both sides of zero.
         most = i32::MAX as u32 / m as u32;
         q = e(Op::AK(Alu::Add, most as i64), q);

@@ -18,7 +18,17 @@ pub fn find(vm: Vm, v: V, name: R) -> Option<Slot> {
     if !is_ref(v) || !object::is_plain(vm, v as R) {
         return None;
     }
-    if vm.w(name + STR_HOME) & (PRIVATE_METHOD | PRIVATE_STATIC) == PRIVATE_METHOD { object::lookup(vm, v as R, name) } else { object::own(vm, v as R, name) }
+    let mut r = v as R;
+    if vm.w(name + STR_HOME) & (PRIVATE_METHOD | PRIVATE_STATIC) == PRIVATE_METHOD {
+        // Only what the class itself made has them, and the shape of that says what it inherits from.
+        while object::own(vm, r, name).is_none() {
+            r = vm.s().shapes[vm.shape(r) as usize].proto;
+            if matches!(r, 0 | abi::EMPTY | abi::INSIDE) {
+                return None;
+            }
+        }
+    }
+    object::own(vm, r, name)
 }
 fn missing<T>(vm: Vm, v: V, name: R, class: R, set: bool) -> Res<T> {
     let how = vm.w(name + STR_HOME);

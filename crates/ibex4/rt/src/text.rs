@@ -74,7 +74,15 @@ impl Text {
             return if m == 1 { find_byte(t, x[0], from) } else { find_bytes(t, x, from) };
         }
         let first = x.at(0);
-        (from..=n - m).find(|&i| self.at(i) == first && self.part(i, i + m).same(x))
+        let Text::Two(t) = self else { return (from..=n - m).find(|&i| self.at(i) == first && self.part(i, i + m).same(x)) };
+        let mut i = from;
+        while let Some(k) = find_unit(&t[..=n - m], first, i) {
+            if m == 1 || self.part(k, k + m).same(x) {
+                return Some(k);
+            }
+            i = k + 1;
+        }
+        None
     }
     pub fn same(self, x: Text) -> bool {
         match (self, x) {
@@ -164,6 +172,33 @@ pub fn find_byte(t: &[u8], c: u8, mut i: usize) -> Option<usize> {
     (i..t.len()).find(|&i| t[i] == c)
 }
 
+/// The same for text with two bytes per character.
+pub fn find_unit(t: &[u16], c: u16, mut i: usize) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        let c = vdupq_n_u16(c);
+        while i < t.len() {
+            let p = t.as_ptr().add(i);
+            let [a, b] = [0, 8].map(|k| vmovn_u16(vceqq_u16(vld1q_u16(p.add(k)), c)));
+            let bits = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(vcombine_u8(a, b)))));
+            if bits != 0 {
+                let k = i + bits.trailing_zeros() as usize / 4;
+                return (k < t.len()).then_some(k);
+            }
+            i += 16;
+        }
+        return None;
+    }
+    #[allow(unreachable_code)]
+    (i..t.len()).find(|&i| t[i] == c)
+}
+/// Does every character fit into one byte?
+fn fits(s: &[u16]) -> bool {
+    let (most, rest) = s.as_chunks::<16>();
+    most.iter().all(|x| x.iter().fold(0, |a, b| a | b) < 256) && rest.iter().all(|&c| c < 256)
+}
+
 /// Collects text whose width isn't known yet.
 #[derive(Default)]
 pub struct Out {
@@ -174,7 +209,8 @@ pub struct Out {
 impl Out {
     /// One that uses memory from before, if nothing else does at the moment.
     pub fn new(vm: Vm) -> Out {
-        Out { one: core::mem::take(&mut vm.s().scratch), ..Default::default() }
+        let (one, two) = core::mem::take(&mut vm.s().scratch);
+        Out { one, two, wide: false }
     }
     pub fn push(&mut self, c: u16) {
         if !self.wide && c < 256 {
@@ -188,7 +224,7 @@ impl Out {
             self.wide = true;
             self.two.reserve(self.one.len() + 16);
             self.two.extend(self.one.iter().map(|&b| b as u16));
-            self.one = Vec::new();
+            self.one.clear();
         }
     }
     pub fn ascii(&mut self, s: &[u8]) {
@@ -239,13 +275,11 @@ impl Out {
         self.one.contains(&c) || self.two.contains(&(c as u16))
     }
     pub fn done(mut self, vm: Vm) -> R {
-        if self.wide {
-            return new2(vm, &self.two);
-        }
-        let r = new1(vm, &self.one);
-        if self.one.capacity() <= 1 << 16 {
+        let r = if self.wide { new2(vm, &self.two) } else { new1(vm, &self.one) };
+        if self.one.capacity().max(2 * self.two.capacity()) <= 1 << 16 {
             self.one.clear();
-            vm.s().scratch = self.one;
+            self.two.clear();
+            vm.s().scratch = (self.one, self.two);
         }
         r
     }
@@ -434,15 +468,27 @@ pub fn clean(s: &[u8], mut i: usize) -> usize {
     }
     (i..s.len()).find(|&i| s[i] < 0x20 || s[i] == b'"' || s[i] == b'\\').unwrap_or(s.len())
 }
+/// The same for two bytes per character, where halves of pairs are special as well.
+pub fn clean2(s: &[u16], mut i: usize) -> usize {
+    let odd = |c: u16| c < 0x20 || c == 0x22 || c == 0x5C || c & 0xF800 == 0xD800;
+    while let Some(w) = s[i..].first_chunk::<8>() {
+        if w.iter().fold(false, |x, &c| x | odd(c)) {
+            break;
+        }
+        i += 8;
+    }
+    (i..s.len()).find(|&i| odd(s[i])).unwrap_or(s.len())
+}
 pub fn new2(vm: Vm, s: &[u16]) -> R {
-    if s.iter().all(|&c| c < 256) {
+    if fits(s) {
         match *s {
             [] => return abi::BLANK,
             [c] => return one(vm, c),
             _ => {}
         }
         let r = blank(vm, s.len(), false);
-        s.iter().enumerate().for_each(|(i, &c)| vm.set(r + STR_DATA + i as u32, c as u8));
+        let to = unsafe { core::slice::from_raw_parts_mut(vm.at(r + STR_DATA), s.len()) };
+        to.iter_mut().zip(s).for_each(|(a, &c)| *a = c as u8);
         return r;
     }
     let r = blank(vm, s.len(), true);
@@ -566,7 +612,7 @@ pub fn slice(vm: Vm, r: R, from: i32, to: i32, make: impl Fn(Vm, R, usize, usize
 /// it needn't be the end of a long string to share its characters.
 pub fn piece(vm: Vm, r: R, from: usize, to: usize) -> R {
     let r = flat(vm, r);
-    let same = from < to && to - from < len(vm, r) && !matches!(view(vm, r), Text::Two(s) if s[from..to].iter().all(|&c| c < 256));
+    let same = from < to && to - from < len(vm, r) && !matches!(view(vm, r), Text::Two(s) if fits(&s[from..to]));
     same.then(|| shared(vm, r, from, to)).flatten().unwrap_or_else(|| part(vm, r, from, to))
 }
 /// A string for such a piece if nothing was added to it after all.
@@ -589,7 +635,7 @@ pub fn part(vm: Vm, r: R, from: usize, to: usize) -> R {
         _ if n == 0 => abi::BLANK,
         x if n == x.len() => r,
         Text::One(s) => cut(vm, r, s, from, to),
-        Text::Two(s) if last && s[from..].iter().any(|&c| c > 255) => shared(vm, r, from, to).unwrap_or_else(|| new2(vm, &s[from..])),
+        Text::Two(s) if last && !fits(&s[from..]) => shared(vm, r, from, to).unwrap_or_else(|| new2(vm, &s[from..])),
         Text::Two(s) => new2(vm, &s[from..to]),
     }
 }
@@ -722,9 +768,6 @@ impl Atoms {
 pub fn is_atom(vm: Vm, r: R) -> bool {
     vm.shape(r) != shape::ROPE && vm.w(r + STR_HOME) & IS_ATOM != 0
 }
-/// Bits kept with a name: whether anybody asked if built-in objects have it, and that they don't.
-pub const ASKED: u32 = 1 << 30;
-pub const ORDINARY: u32 = 1 << 29;
 /// The name that a string in one piece is or is like, or 0 if no property has ever had one like that.
 #[inline]
 pub fn known(vm: Vm, k: R) -> R {
@@ -745,8 +788,8 @@ pub fn is_ordinary<I: Iterator<Item = &'static str>>(vm: Vm, name: R, all: impl 
     let h = vm.w(name + STR_HOME);
     let name = if h & IS_ATOM == 0 && h != 0 { h << 1 } else { name };
     let h = vm.w(name + STR_HOME);
-    if h & IS_ATOM != 0 && h & ASKED != 0 {
-        return h & ORDINARY != 0;
+    if h & IS_ATOM != 0 && h & abi::ASKED != 0 {
+        return h & abi::ORDINARY != 0;
     }
     let usual = &mut vm.s().usual;
     if usual.is_empty() {
@@ -771,11 +814,12 @@ pub fn is_ordinary<I: Iterator<Item = &'static str>>(vm: Vm, name: R, all: impl 
     }
     let yes = usual[i] == 0 || !all().any(|n| view(vm, name).same(Text::One(n.as_bytes())));
     if h & IS_ATOM != 0 {
-        vm.set_w(name + STR_HOME, h | ASKED | if yes { ORDINARY } else { 0 });
+        vm.set_w(name + STR_HOME, h | abi::ASKED | if yes { abi::ORDINARY } else { 0 });
     }
     yes
 }
-/// The one string with these contents that properties are named by. Another with the same text remembers it.
+/// The one string with these contents that properties are named by. Another with the same text remembers it. A symbol is
+/// a name already.
 pub fn atom(vm: Vm, r: R) -> R {
     let r = flat(vm, r);
     let h = vm.w(r + STR_HOME);
@@ -837,10 +881,10 @@ macro_rules! names {
     ($($id:ident $s:literal,)*) => {
         /// Strings that the runtime itself uses.
         #[derive(Default)]
-        pub struct Names { pub empty: R, pub iterator: R, $(pub $id: R,)* }
+        pub struct Names { pub empty: R, pub iterator: R, pub async_iterator: R, pub tag: R, $(pub $id: R,)* }
         impl Names {
             pub fn new(vm: Vm) -> Names {
-                let mut n = Names { empty: abi::BLANK, iterator: vm.s().p.iterator, ..Default::default() };
+                let mut n = Names { empty: abi::BLANK, iterator: vm.s().p.iterator, async_iterator: vm.s().p.async_iterator, tag: vm.s().p.tag, ..Default::default() };
                 $(n.$id = own_name(vm, $s);)*
                 n
             }
@@ -853,9 +897,11 @@ names! {
     function "function", symbol "symbol", bigint "bigint", message "message", name "name", stack "stack",
     error "Error", type_error "TypeError", range_error "RangeError", reference_error "ReferenceError", size "size",
     constructor "constructor", value "value", get "get", set "set", writable "writable", enumerable "enumerable",
-    configurable "configurable", to_json "toJSON", value_of "valueOf", to_string "toString", index "index",
+    configurable "configurable", to_json "toJSON", value_of "valueOf", to_string "toString", join "join", index "index",
     input "input", object_text "[object Object]", comma ",", last_index "lastIndex", source "source", flags "flags", then "then",
     groups "groups", indices "indices", global "global", ignore_case "ignoreCase", multiline "multiline",
     dot_all "dotAll", unicode "unicode", unicode_sets "unicodeSets", sticky "sticky", has_indices "hasIndices",
-    syntax_error "SyntaxError", eval_error "EvalError", uri_error "URIError", has_own "hasOwnProperty", proto "__proto__", cause "cause",
+    description "description", object_name "Object", syntax_error "SyntaxError", eval_error "EvalError", uri_error "URIError", has_own "hasOwnProperty", proto "__proto__", prototype "prototype", cause "cause",
+    usage "usage", locale_matcher "localeMatcher", collation "collation", numeric "numeric", case_first "caseFirst", sensitivity "sensitivity",
+    ignore_punctuation "ignorePunctuation",
 }

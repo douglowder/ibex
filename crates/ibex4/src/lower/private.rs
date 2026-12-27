@@ -61,7 +61,15 @@ impl<'a> Low<'a> {
             }
         }
         let (x, n, c) = (self.raw(base), self.atom(name), self.atom(class));
-        let ask = |s: &mut Self| s.rt(Rt::get_private, &[x, n, c]);
+        // The language's own classes say it their way.
+        let own = self.src.native.filter(|_| matches!(self.src.op(base), Op::This)).map(|n| self.atom(n));
+        let ask = |s: &mut Self| match own {
+            Some(own) => {
+                let x = s.conv(x, Rep::Loose);
+                s.rt(Rt::throw_receiver, &[x, own])
+            }
+            None => s.rt(Rt::get_private, &[x, n, c]),
+        };
         if quiet {
             ask(self);
             return;
@@ -73,6 +81,9 @@ impl<'a> Low<'a> {
             }
             None => {
                 let y = ask(self);
+                if self.dead {
+                    return;
+                }
                 self.conv(y, rep_of(t))
             }
         };

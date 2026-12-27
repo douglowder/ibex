@@ -1,16 +1,27 @@
 //! From source text to the JavaScript-level form. Builds SSA directly, after Braun and others (CC 2013), and
 //! records what each branch proves about the values it tests.
 
+mod arguments;
+mod birth;
+mod bundle;
 mod class;
 mod cond;
 mod expr;
 mod gather;
+mod hidden;
+mod once;
 mod pairs;
+mod parts;
 mod pattern;
+mod proof;
+mod prototypes;
 mod said;
 mod scope;
 mod split;
 mod stmt;
+mod streams;
+mod symbols;
+mod tagged;
 mod tails;
 
 use crate::ir::*;
@@ -24,55 +35,10 @@ use oxc_syntax::symbol::SymbolId;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scope::{Class as Storage, Scopes};
 use smallvec::smallvec;
+pub use birth::{Birth, Event};
 pub use split::RETURN;
-
-/// A byte that text never has. In a name that no text is equal to, it's followed by a number.
-const SECRET: u8 = 0xFF;
-/// Interned strings: property names and string constants.
-#[derive(Default)]
-pub struct Atoms(IndexSet<Box<[u8]>, rustc_hash::FxBuildHasher>);
-impl Atoms {
-    pub fn add(&mut self, s: &[u8]) -> Atom {
-        match self.0.get_index_of(s) {
-            Some(i) => i as Atom,
-            None => self.0.insert_full(s.into()).0 as Atom,
-        }
-    }
-    pub fn str(&mut self, s: &str) -> Atom {
-        self.add(s.as_bytes())
-    }
-    pub fn find(&self, s: &str) -> Option<Atom> {
-        self.0.get_index_of(s.as_bytes()).map(|i| i as Atom)
-    }
-    /// A name that nothing else is equal to, not even the same text: what a class calls `#name`, or a symbol.
-    pub fn secret(&mut self, shown: &str) -> Atom {
-        let n = self.0.len() as u32;
-        self.0.insert([shown.as_bytes(), &[SECRET], &n.to_le_bytes()].concat().into());
-        n
-    }
-    pub fn is_secret(&self, a: Atom) -> bool {
-        matches!(self.0[a as usize][..], [.., SECRET, _, _, _, _])
-    }
-    pub fn get(&self, a: Atom) -> String {
-        String::from_utf8_lossy(self.bytes(a)).into_owned()
-    }
-    /// UTF-8, except that a lone surrogate is encoded as if it were a character.
-    pub fn bytes(&self, a: Atom) -> &[u8] {
-        let s = &self.0[a as usize];
-        if self.is_secret(a) { &s[..s.len() - 5] } else { s }
-    }
-    /// Does this name a position in an array or a string?
-    pub fn is_index(&self, a: Atom) -> bool {
-        let s = self.bytes(a);
-        let digits = (1..=10).contains(&s.len()) && s.iter().all(|c| c.is_ascii_digit()) && (s[0] != b'0' || s.len() == 1);
-        digits && s.iter().fold(0, |n, &c| n * 10 + (c - b'0') as u64) < u32::MAX as u64
-    }
-    /// Can this be a number written out?
-    pub fn is_numeric(&self, a: Atom) -> bool {
-        let s = self.bytes(a);
-        matches!(s.first(), Some(b'0'..=b'9' | b'-')) || matches!(s, b"NaN" | b"Infinity")
-    }
-}
+use std::rc::Rc;
+pub use symbols::Atoms;
 
 pub struct GlobalInfo {
     pub name: String,
@@ -80,6 +46,10 @@ pub struct GlobalInfo {
     pub constant: bool,
     /// A variable, rather than a property of `globalThis`.
     pub declared: bool,
+    /// It's `undefined` until its declaration runs, or its first assignment.
+    pub hoisted: bool,
+    /// The function it belongs to, by the number of its scope.
+    pub scope: u32,
 }
 pub struct Method {
     pub name: Atom,
@@ -108,22 +78,37 @@ pub struct ClassInfo {
     pub has_parent: bool,
     pub ctor_caps: u16,
     pub methods: Vec<Method>,
-    /// Properties the constructor always assigns before anything else can see the object.
-    pub born: Vec<Atom>,
-    /// Those of them that are declared as fields.
+    /// What the constructor does before anything else can see the object, and the declared fields that it gives.
+    pub birth: Rc<Birth>,
     pub fields: Vec<Atom>,
-    /// Those of them that come after an assignment that only some objects get.
-    pub late: Vec<Atom>,
-    /// Properties that the constructor may read before it gives them a value.
-    pub early: Vec<Atom>,
-    /// Some objects get properties that others don't.
-    pub mixed: bool,
-    /// Nothing sees the object before the whole constructor is done.
-    pub clean: bool,
     /// The declaration runs once.
     pub once: bool,
     /// Static fields that the class has before anything can look at it.
     pub statics: Vec<Atom>,
+    /// A plain function that something uses with `new`.
+    pub plain: bool,
+    /// One of the language's own classes: its place in `abi::NATIVE`, counted from 1, and the private name under which
+    /// the runtime finds what its objects are about.
+    pub native: u8,
+    pub held: Atom,
+}
+impl ClassInfo {
+    pub fn new(name: Atom) -> ClassInfo {
+        ClassInfo {
+            name,
+            ctor: 0,
+            has_parent: false,
+            ctor_caps: 0,
+            methods: vec![],
+            birth: Rc::new(Birth { clean: true, ..Birth::default() }),
+            fields: vec![],
+            once: false,
+            statics: vec![],
+            plain: false,
+            native: 0,
+            held: 0,
+        }
+    }
 }
 #[derive(Default)]
 pub struct Program {
@@ -131,22 +116,54 @@ pub struct Program {
     pub fns: Vec<Func>,
     pub globals: Vec<GlobalInfo>,
     pub classes: Vec<ClassInfo>,
+    /// What plain functions that use `this` would be as classes.
+    pub makers: FxHashMap<FnId, ClassInfo>,
     pub privates: FxHashMap<Atom, Private>,
+    /// What methods do to an object that nothing else can see yet.
+    pub births: FxHashMap<FnId, Rc<Birth>>,
+    /// The name under which an object keeps what it inherits from, if that isn't known while compiling. It's private, so
+    /// nothing else can see it.
+    pub above: Atom,
     /// `Symbol.iterator`, if the program may give its own objects such a method.
     pub iterator: Option<Atom>,
+    /// The same for `Symbol.asyncIterator`. The library looks for it too.
+    pub async_iterator: Option<Atom>,
+    /// `Symbol.toStringTag`, if it may say what one of them is.
+    pub tag: Option<Atom>,
     /// Built-ins written in JavaScript.
     pub library: FxHashMap<String, FnId>,
     /// If the program's own code has to wait for something, its second half, and what it was before it was split, with
     /// the same numbers for blocks and values.
     pub whole: Option<(FnId, Func)>,
+    /// Whether names of properties that a loop goes over are looked at one at a time.
+    pub cases: bool,
     /// Some object has its own `toString` or `valueOf`, so turning a value into a primitive can run code.
     pub coercions: bool,
+    /// It makes proxies, so reading any property can run code.
+    pub proxies: bool,
+    /// Objects that it makes from parsed JSON have to be like those that it makes itself. See `infer/adopt.rs`.
+    pub adopts: bool,
+    /// Some object has a method called `then`, so what's waited for may be one.
+    pub thens: bool,
+    /// The same, or some object of a class that this compiler added does.
+    pub conversions: bool,
+    /// Patterns, with their flags, that name Unicode properties, and the same without.
+    pub spelled: FxHashMap<(Atom, u32), Atom>,
+    /// Where a `catch` begins that always throws again.
+    pub again: FxHashSet<u32>,
+    /// The program is to stop where it gets to something that isn't supported yet, instead of being refused for it.
+    pub stops: bool,
     pub file: String,
     pub source: String,
+    /// What the source was, if it isn't what's in the file.
+    pub origin: Option<bundle::Origin>,
+    /// Where in the source the classes of the language are that this compiler added.
+    pub given: std::ops::Range<u32>,
 }
 impl Program {
     pub fn at(&self, pos: u32) -> String {
-        let before = &self.source[..(pos as usize).min(self.source.len())];
+        let (text, pos) = self.origin.as_ref().map_or((&self.source, pos), |o| (&o.text, o.place(pos)));
+        let before = &text[..(pos as usize).min(text.len())];
         let line = before.matches('\n').count() + 1;
         let col = before.len() - before.rfind('\n').map_or(0, |i| i + 1) + 1;
         format!("{}:{line}:{col}", self.file)
@@ -158,6 +175,8 @@ impl Program {
 pub(crate) enum Var {
     Sym(SymbolId),
     This,
+    /// Everything the function was called with.
+    Args,
     /// The compiler's own.
     Tmp(u32),
 }
@@ -174,7 +193,9 @@ pub(crate) enum Path {
     Mem(Mem),
 }
 pub(crate) enum Ctl<'a> {
-    Loop { labels: Vec<String>, brk: B, cont: B, iter: Option<V> },
+    /// What it goes over, if that has to know when the loop ends early, and where it is in the source if the loop waits
+    /// for each item.
+    Loop { labels: Vec<String>, brk: B, cont: B, iter: Option<(V, Option<u32>)> },
     Switch { brk: B },
     Label { label: String, brk: B },
     Finally(&'a BlockStatement<'a>),
@@ -199,8 +220,16 @@ pub(crate) struct Cx<'a> {
     /// Which property a value was read from, and which path a value was read through.
     read_from: FxHashMap<V, (V, Atom)>,
     came_by: FxHashMap<V, Path>,
+    /// What tests prove, and where branches meet that a value comes from.
+    proofs: FxHashMap<V, proof::Proof>,
+    meets: FxHashMap<V, B>,
+    /// What variables gave that never hold anything but numbers.
+    numbers: FxHashSet<V>,
+    /// The same with one symbol, or nothing yet.
+    symbols: FxHashMap<V, Atom>,
     captures: Vec<(SymbolId, bool)>, // variable, and whether it's captured as a cell
-    captures_this: Option<u16>,
+    /// Which of `this` and `arguments` an arrow function shares with what's around it.
+    shares: Vec<Var>,
     ctl: Vec<Ctl<'a>>,
     handler: Option<B>,
     slots: Vec<Slots>,
@@ -222,6 +251,7 @@ pub struct Front<'a> {
     pub(crate) p: Program,
     pub(crate) scoping: Scoping,
     pub(crate) scopes: Scopes,
+    runs: once::Runs,
     pub(crate) cx: Cx<'a>,
     pub(crate) errors: Vec<(u32, String)>,
     /// The functions around what is being lowered, as numbers of their scopes.
@@ -235,32 +265,62 @@ pub struct Front<'a> {
     any_accessor: bool,
     /// Objects themselves may have getters, not only what they inherit from.
     own_getters: bool,
+    /// Something has a getter that a computed key can name, or a number can.
+    getters: bool,
+    number_getters: bool,
+    /// Going over something may run code of the program.
+    iterators: bool,
+    numbers: FxHashSet<SymbolId>,
     /// The program defines `valueOf` or `toString`, so arithmetic may run its code.
     /// Properties of `globalThis` that the program assigns.
     pub(crate) global_props: FxHashMap<Atom, u32>,
+    /// Symbols, by where the program makes them.
+    symbols: FxHashMap<u32, Atom>,
+    /// The variable that holds `console`, if the program does more with it than calling what it has.
+    console: Option<u32>,
 }
 
 /// Lowers the library, then the program.
-pub fn run(file: &str, source: &str) -> Result<Program, String> {
+/// `converts` says that turning an object into a primitive can run code of the program, whether or not it shows, and
+/// `proxies` that it makes some.
+pub fn run(file: &str, source: &str, stops: bool, (converts, proxies): (bool, bool)) -> Result<Program, String> {
+    let (mut text, mut origin, mut given) = (source.to_string(), None, 0..0);
+    if let Some((new, from)) = bundle::rewrite(source) {
+        (text, origin) = (new, Some(from));
+    }
+    if let Some((new, at)) = parts::add(file, &text, &mut origin) {
+        (text, given) = (new, at);
+    }
+    let source = text.as_str();
     let library = include_str!("../library.js").to_string() + &replacers();
-    let mut p = Program { file: "library.js".into(), source: library, ..Default::default() };
+    let mut p = Program { file: "library.js".into(), source: library, stops, ..Default::default() };
+    p.above = p.atoms.secret("prototype");
+    p.privates.insert(p.above, Private { class: p.above, method: false, is_static: false });
     if source.contains("Symbol") && source.contains("iterator") {
-        p.iterator = Some(p.atoms.secret("[Symbol.iterator]"));
+        p.iterator = p.atoms.known("iterator");
+    }
+    if source.contains("await") && source.contains("for") || source.contains("asyncIterator") {
+        p.async_iterator = p.atoms.known("asyncIterator");
+    }
+    if source.contains("toStringTag") {
+        p.tag = p.atoms.known("toStringTag");
     }
     // Function 0 is the program's module body. Its place is filled last.
     p.fns.push(Func::new("main".into(), FnKind::Main));
     let (mut p, _) = module(p)?;
     for i in 1..p.fns.len() {
-        p.fns[i].ours = true;
+        (p.fns[i].ours, p.fns[i].once, p.fns[i].after, p.fns[i].scope) = (true, false, None, u32::MAX);
         let name = p.fns[i].name.clone();
-        if name.starts_with('$') {
+        if name == "$bound" {
+            (p.fns[i].sort, p.fns[i].nameless) = (ibex4_abi::FN_BOUND, true);
+        } else if name.starts_with('$') {
             p.library.insert(name, i as FnId);
         }
     }
-    p.file = file.into();
-    p.source = source.into();
+    (p.file, p.coercions, p.proxies, p.thens) = (file.into(), converts, proxies, proxies);
+    (p.source, p.origin, p.given) = (source.into(), origin, given);
     let (mut p, main) = module(p)?;
-    let waits = main.rpo().iter().any(|&b| main.b(b).insts.iter().any(|&v| main.op(v) == &Op::Await));
+    let waits = main.rpo().iter().any(|&b| main.b(b).insts.iter().any(|&v| matches!(main.op(v), Op::Await | Op::Next(_))));
     p.fns[0] = main;
     if waits {
         split::run(&mut p, 0);
@@ -300,13 +360,22 @@ fn module(mut p: Program) -> Result<(Program, Func), String> {
         return render!(built.diagnostics);
     }
     let scoping = built.semantic.into_scoping();
-    let scopes = Scopes::new(program, &scoping, &mut p);
-    let main = Cx::new("main".into(), FnKind::Main, 0);
-    let mut l = Front { p, scoping, scopes, cx: main, errors: vec![], inside: vec![], privates: vec![], defining: vec![], accessors: Default::default(), any_accessor: false, own_getters: false, global_props: Default::default() };
+    let mut runs = once::Runs::new(program, &scoping);
+    p.again = std::mem::take(&mut runs.again);
+    let scopes = Scopes::new(program, &scoping, &mut p, &runs);
+    let mut main = Cx::new("main".into(), FnKind::Main, 0);
+    main.f.scope = scoping.root_scope_id().index() as u32;
+    let mut l = Front { p, scoping, scopes, runs, cx: main, errors: vec![], inside: vec![], privates: vec![], defining: vec![], accessors: Default::default(), any_accessor: false, own_getters: false, getters: false, number_getters: false, iterators: false, numbers: Default::default(), global_props: Default::default(), symbols: Default::default(), console: None };
+    l.numbers = hidden::numbers(program, &l.scoping);
     expr::Special { l: &mut l }.scan(program);
+    if l.p.library.is_empty() {
+        // Nothing here knows the program yet.
+        (l.getters, l.number_getters, l.iterators, l.p.coercions) = (true, true, true, true);
+    }
     l.start(0);
     let undef = l.emit(Op::Undef, &[], 0);
     l.write(Var::This, undef);
+    l.make_console();
     l.enter_scope(program.scope_id.get().unwrap(), &program.body);
     for s in &program.body {
         l.stmt(s);
@@ -336,8 +405,12 @@ impl<'a> Cx<'a> {
             now: Default::default(),
             read_from: Default::default(),
             came_by: Default::default(),
+            proofs: Default::default(),
+            meets: Default::default(),
+            numbers: Default::default(),
+            symbols: Default::default(),
             captures: vec![],
-            captures_this: None,
+            shares: vec![],
             ctl: vec![],
             handler: None,
             slots: vec![],
@@ -430,7 +503,12 @@ impl<'a> Front<'a> {
             // Unreachable code still needs values to talk about.
             return self.cx.f.inst(Op::Undef, smallvec![], Rep::None, pos);
         }
-        self.cx.f.push(self.cx.cur, op, a, Rep::None, pos)
+        let hidden = self.hides(&op, a);
+        let v = self.cx.f.push(self.cx.cur, op, a, Rep::None, pos);
+        if hidden {
+            self.forget(None);
+        }
+        v
     }
     /// Notes how the program writes what this calls or goes over.
     pub(crate) fn tell(&mut self, v: V, said: String) -> V {
@@ -438,9 +516,10 @@ impl<'a> Front<'a> {
         self.cx.f.said.insert(v, a);
         v
     }
+    /// Whether the program ever gets here is for others to say.
     pub(crate) fn unsupported(&mut self, span: Span, what: &str) -> V {
-        self.errors.push((span.start, format!("{what} isn't supported yet")));
-        self.emit(Op::Undef, &[], span.start)
+        let a = self.p.atoms.str(what);
+        self.emit(Op::Stop(a), &[], span.start)
     }
     pub(crate) fn undef(&mut self) -> V {
         self.emit(Op::Undef, &[], 0)
@@ -503,6 +582,7 @@ impl<'a> Front<'a> {
     fn phi(&mut self, b: B, a: Args) -> V {
         let v = self.cx.f.inst(Op::Phi, a, Rep::None, 0);
         self.cx.f.bm(b).insts.insert(0, v);
+        self.cx.meets.insert(v, b);
         v
     }
     fn fill_phi(&mut self, b: B, var: Var, phi: V) {
@@ -513,18 +593,17 @@ impl<'a> Front<'a> {
     /// The value of a variable at the function's start: a captured one, or nothing yet.
     fn initial(&mut self, b: B, var: Var) -> V {
         let op = match var {
-            Var::This if self.cx.f.kind == FnKind::Arrow => {
-                if self.cx.captures_this.is_none() {
-                    self.cx.captures_this = Some(self.cx.captures.len() as u16 + 1000);
-                }
-                Op::Capture(u16::MAX) // numbered when the closure is made
+            Var::This | Var::Args if self.cx.f.kind == FnKind::Arrow => {
+                self.cx.shares.push(var);
+                Op::Capture(u16::MAX - (self.cx.shares.len() - 1) as u16) // numbered when the closure is made
             }
             Var::This => Op::This,
+            Var::Args => Op::Rest(0),
             Var::Sym(s) if self.scopes.itself(s) == Some(self.cx.scope_owner) => Op::SelfFn,
             Var::Sym(s) if self.scopes.owner_of(s) != self.cx.scope_owner => Op::Capture(self.capture(s, false)),
             _ => Op::Empty,
         };
-        if b != 0 && !matches!(op, Op::Capture(_) | Op::This | Op::SelfFn) {
+        if b != 0 && !matches!(op, Op::Capture(_) | Op::This | Op::Rest(_) | Op::SelfFn) {
             // An unreachable block: any value will do.
             return self.cx.f.inst(Op::Undef, smallvec![], Rep::None, 0);
         }
@@ -576,6 +655,16 @@ impl<'a> Front<'a> {
         Some(self.check_init(s, v, pos))
     }
     pub(crate) fn load_sym(&mut self, s: SymbolId, span: Span) -> V {
+        let v = self.load(s, span);
+        if self.numbers.contains(&s) {
+            self.cx.numbers.insert(v);
+        }
+        if let Some(a) = self.symbol_in(s) {
+            self.cx.symbols.insert(v, a);
+        }
+        v
+    }
+    fn load(&mut self, s: SymbolId, span: Span) -> V {
         let pos = span.start;
         if let Some(v) = self.check_early(s, pos) {
             return v;
@@ -664,6 +753,12 @@ impl<'a> Front<'a> {
             _ => false,
         });
     }
+    /// The same where a function waits. A declaration that hasn't run yet may run meanwhile.
+    pub(crate) fn waited(&mut self) {
+        self.forget(None);
+        let globals = &self.p.globals;
+        self.cx.now.retain(|k, _| !matches!(k, Mem::Global(g) if globals[*g as usize].hoisted));
+    }
     pub(crate) fn current(&mut self, p: Path) -> Option<V> {
         match p {
             Path::Var(v) => Some(self.read(v)),
@@ -688,11 +783,13 @@ impl<'a> Front<'a> {
         self.p.fns.push(Func::new(name.clone(), kind));
         let mut cx = Cx::new(name, kind, scope);
         (cx.f.pos, cx.f.steps, cx.f.class) = (span.start, steps, class);
+        (cx.f.scope, cx.f.once, cx.f.after) = (scope, steps == Steps::One && self.runs.once(scope), self.runs.after.get(&scope).copied());
         cx.f.sort = match steps {
             _ if matches!(kind, FnKind::Ctor | FnKind::DerivedCtor) => ibex4_abi::FN_CLASS,
             Steps::One => ibex4_abi::FN_PLAIN,
             Steps::Awaits => ibex4_abi::FN_ASYNC,
-            _ => ibex4_abi::FN_GENERATOR,
+            Steps::Yields => ibex4_abi::FN_GENERATOR,
+            Steps::Both => ibex4_abi::FN_STREAM,
         };
         cx.class = class;
         cx.fields = fields;
@@ -703,6 +800,9 @@ impl<'a> Front<'a> {
         self.cx.f.nparams = params.map_or(0, |p| p.items.len()) as u16;
         self.cx.f.expects = params.map_or(0, |p| p.items.iter().take_while(|p| p.initializer.is_none()).count()) as u16;
         self.declare(scope);
+        if self.scopes.symbols_in.get(&scope).is_some_and(|all| all.iter().any(|s| self.scopes.twice.contains(s))) {
+            self.unsupported(span, "a `var` that repeats a parameter which the default value of another one uses in a function");
+        }
         if let (FnKind::Ctor, Body::Block(_)) = (kind, &body) {
             self.init_fields(fields);
         }
@@ -743,19 +843,22 @@ impl<'a> Front<'a> {
         let mut f = done.f;
         let n = done.captures.len() as u16;
         for i in &mut f.insts {
-            if i.op == Op::Capture(u16::MAX) {
-                i.op = Op::Capture(n);
+            if let Op::Capture(k @ 0xFFF0..) = i.op {
+                i.op = Op::Capture(n + (u16::MAX - k));
             }
+        }
+        if let (Some(&all), true) = (done.vars.get(&(0, Var::Args)), kind != FnKind::Arrow && params.is_some_and(|p| p.rest.is_some())) {
+            f.insts[all as usize].op = Op::Undef;
+            let what = self.p.atoms.str("`arguments` next to a rest parameter");
+            let stop = f.inst(Op::Stop(what), smallvec![], Rep::None, span.start);
+            f.bm(0).insts.insert(0, stop);
         }
         gather::run(&mut f, self.p.atoms.find("__proto__"));
         if steps == Steps::One {
             tails::run(&mut f);
         }
         self.p.fns[id as usize] = f;
-        if steps == Steps::Both {
-            self.errors.push((span.start, "an async generator isn't supported yet".into()));
-        }
-        if steps != Steps::One && self.errors.is_empty() {
+        if steps != Steps::One {
             split::run(&mut self.p, id);
         }
         let mut caps: Vec<V> = done
@@ -763,9 +866,7 @@ impl<'a> Front<'a> {
             .iter()
             .map(|&(s, cell)| if cell { self.cell(s) } else { self.read(Var::Sym(s)) })
             .collect();
-        if done.captures_this.is_some() {
-            caps.push(self.read(Var::This));
-        }
+        caps.extend(done.shares.iter().map(|&x| self.read(x)));
         (id, caps)
     }
 }

@@ -9,12 +9,21 @@ use crate::fail::{self, Say};
 use crate::gc;
 use crate::map;
 use crate::private;
+use crate::proto;
+use crate::symbol;
 use crate::table::Pairs;
 use crate::text::{self, Text};
 use crate::vm::*;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use ibex4_abi::{self as abi, Kind, MAX_SHAPES, NO_HOME, STR_HOME, Store, sh, shape};
+
+mod adopt;
+mod forms;
+mod places;
+pub use adopt::*;
+pub use forms::*;
+pub use places::*;
 
 /// Where a property is: in extra storage at this index, or at home. Then its attributes.
 pub const EXTRA: u32 = 1 << 31;
@@ -25,7 +34,10 @@ pub const FIXED: u32 = 1 << 28;
 pub const ACCESSOR: u32 = 1 << 27;
 /// Not the object's own: what an error inherits under this name, kept at home because compiled code reads it there.
 pub const LENT: u32 = 1 << 26;
-const ATTRS: u32 = READ_ONLY | HIDDEN | FIXED | ACCESSOR | LENT;
+/// Nothing lists a property whose name is a symbol, so all of those are hidden. This one isn't enumerable either, which
+/// whoever copies it has to know.
+const UNCOPIED: u32 = 1 << 25;
+const ATTRS: u32 = READ_ONLY | HIDDEN | FIXED | ACCESSOR | LENT | UNCOPIED;
 const INDEX: u32 = 0xFF_FFFF;
 /// What the first number of a pair says that isn't a shape: that the other is the hash of a list of names, or a size.
 const FORMS: u32 = u32::MAX;
@@ -50,6 +62,8 @@ pub struct Shape {
     index: Vec<u8>,
     /// The properties that `Object.keys` lists, in its order, once something has asked.
     listed: Option<Box<[Prop]>>,
+    /// Some of its names are symbols.
+    pub symbols: bool,
     /// What objects inherit from: zero for `Object.prototype`, and `EMPTY` for nothing.
     pub proto: R,
     /// For a class, its instances' prototype.
@@ -57,14 +71,23 @@ pub struct Shape {
     /// Slots of extra storage given out.
     extras: u32,
     pub dict: bool,
+    /// Made by `JSON.parse`, in a program that checks what it makes its own objects from.
+    parsed: bool,
     /// No properties can be added.
     pub closed: bool,
     /// For errors, one more than the position of their built-in class in `abi::ERRORS`.
     pub error: u8,
+    /// Made by one of the language's own classes written in JavaScript, one of `abi::NATIVE`, or what those inherit from.
+    pub native: u8,
     /// A closure. What it captured is described by `sh::CAPS`, and leaves no room for properties.
     closure: bool,
-    /// A function without a prototype.
+    /// A function without a `prototype`.
     pub bare: bool,
+    /// One that gets its own when something asks for it.
+    pub maker: bool,
+    /// Do the classes of an error say themselves what its `name` and its `message` are as long as it has none?
+    pub named: bool,
+    pub told: bool,
     caps: u32,
 }
 
@@ -75,6 +98,9 @@ impl Shape {
     }
     pub fn under(proto: R) -> Shape {
         Shape { proto, ..Default::default() }
+    }
+    pub fn names(&self) -> impl Iterator<Item = R> {
+        self.props.iter().map(|p| p.name)
     }
     /// For errors of the built-in class at this position in `abi::ERRORS`.
     pub fn error(kind: usize) -> Shape {
@@ -136,7 +162,7 @@ pub fn add_shape(vm: Vm, kind: Kind, size: u32, aux: u32, s: Shape) -> u32 {
 pub fn set_shape(vm: Vm, n: u32, kind: Kind, size: u32, aux: u32, mut s: Shape) {
     let rec = record(n);
     vm.set(rec + sh::KIND, kind as u8);
-    vm.set(rec + sh::FLAGS, (kind == Kind::Object && !s.dict && !s.closed && s.error == 0 && s.props.iter().all(|p| p.attrs() == 0 || private::is(vm, p.name))) as u8);
+    vm.set(rec + sh::FLAGS, (kind == Kind::Object && !s.dict && !s.closed && s.error == 0 && s.props.iter().all(|p| p.attrs() == unlisted(vm, p.name) || private::is(vm, p.name))) as u8);
     vm.set(rec + sh::SIZE, size as u16);
     vm.set_w(rec + sh::PROTO, s.proto);
     vm.set_w(rec + sh::AUX, aux);
@@ -176,14 +202,23 @@ pub fn set_shape(vm: Vm, n: u32, kind: Kind, size: u32, aux: u32, mut s: Shape) 
             s.index[k] = i as u8 + 1;
         }
     }
-    vm.s().gc.fresh.extend(s.props.iter().map(|p| p.name).chain([s.proto, s.made]));
+    s.symbols = s.props.iter().any(|p| symbol::is(vm, p.name));
+    vm.s().gc.fresh.extend(s.names().chain([s.proto, s.made]));
     vm.s().shapes[n as usize] = s;
 }
 /// A shape made for the program by the compiler, with every property at home.
 pub fn fixed_shape(vm: Vm, d: &abi::ShapeRec, names: &[R], kind: Kind) {
-    let attrs = |name: R| if name & abi::NAME_HIDDEN != 0 { HIDDEN } else { 0 } | if name & abi::NAME_LENT != 0 { LENT } else { 0 };
-    let props = names.iter().map(|&name| Prop { name: name & !(abi::NAME_HIDDEN | abi::NAME_LENT), at: attrs(name) }).collect();
-    add_shape(vm, kind, d.size, d.aux, Shape { props, proto: d.proto, made: d.made, error: d.error as u8, closure: kind == Kind::Function && d.kind & abi::KIND_CLASS == 0, bare: d.kind & abi::KIND_BARE != 0, caps: d.caps, ..Default::default() });
+    let prop = |&how: &R| {
+        let name = how & !(abi::NAME_HIDDEN | abi::NAME_LENT);
+        let lent = if how & abi::NAME_LENT != 0 { LENT } else { 0 };
+        Prop { name, at: kept(vm, name, if how & abi::NAME_HIDDEN != 0 { HIDDEN } else { 0 }) | lent }
+    };
+    let props = names.iter().map(prop).collect();
+    add_shape(vm, kind, d.size, d.aux, Shape { props, proto: d.proto, made: d.made, error: d.error as u8, native: (d.error >> abi::NATIVE_SHIFT) as u8, closure: kind == Kind::Function && d.kind & abi::KIND_CLASS == 0, bare: d.kind & abi::KIND_BARE != 0, maker: d.kind & abi::KIND_MAKER != 0, named: d.kind & abi::KIND_NAMED != 0, told: d.kind & abi::KIND_TOLD != 0, caps: d.caps, ..Default::default() });
+    if kind == Kind::Stream {
+        let refs = record(vm.s().shapes.len() as u32 - 1) + sh::REFS;
+        vm.set_d(refs, vm.d(refs) | 1 << (abi::STREAM_QUEUE / 4));
+    }
 }
 /// The value of the property that a compiled shape lists at this position.
 pub fn nth(vm: Vm, r: R, i: usize) -> V {
@@ -218,12 +253,12 @@ fn position(s: &Shape, name: R) -> Option<usize> {
 }
 /// The shape an object gets when one property changes.
 fn step(vm: Vm, from: u32, name: R, op: u32, attrs: u32) -> u32 {
-    let key = Pairs::key(from | attrs >> 26 << 16, name | op);
+    let key = Pairs::key(from | attrs >> 25 << 16, name | op);
     if let Some(n) = vm.s().steps.get(key) {
         return n;
     }
     let old = info(vm, from);
-    let mut s = Shape { props: old.props.clone(), proto: old.proto, made: old.made, extras: old.extras, closed: old.closed, error: old.error, closure: old.closure, bare: old.bare, caps: old.caps, dict: old.dict, ..Default::default() };
+    let mut s = Shape { props: old.props.clone(), proto: old.proto, made: old.made, extras: old.extras, closed: old.closed, error: old.error, native: old.native, closure: old.closure, bare: old.bare, maker: old.maker, named: old.named, told: old.told, caps: old.caps, dict: old.dict, parsed: old.parsed, ..Default::default() };
     let at = position(old, name);
     match op {
         ADD_HOME => s.props.push(Prop { name, at: attrs }),
@@ -283,11 +318,11 @@ fn slot_of(vm: Vm, r: R, p: Prop) -> Slot {
     let (off, store, int) = home(vm, p.name);
     Slot { holder: r, at: r + off, store, int, attrs: p.at & ATTRS }
 }
-/// Finds a property that's at home in an object without looking through its shape: the key is a string whose name is
-/// known, and the name says where to look. Whatever is less usual is left to `lookup`.
+/// Finds a property that's at home in an object without looking through its shape: the key is a symbol or a string whose
+/// name is known, and the name says where to look. Whatever is less usual is left to `lookup`.
 #[inline(always)]
 fn quick(vm: Vm, r: R, k: V) -> Option<(u32, Store, bool)> {
-    if !is_ref(k) || !matches!(vm.shape(k as R), shape::STR1 | shape::STR2) {
+    if !is_ref(k) || !matches!(vm.shape(k as R), shape::STR1 | shape::STR2 | shape::SYMBOL) {
         return None;
     }
     let mut name = k as R;
@@ -326,7 +361,7 @@ pub fn plain_get(vm: Vm, r: R, k: V) -> Option<V> {
         return None;
     }
     let k = k as R;
-    if !matches!(vm.shape(k), shape::STR1 | shape::STR2) || !crate::builtin::ordinary(vm, k) {
+    if !matches!(vm.shape(k), shape::STR1 | shape::STR2 | shape::SYMBOL) || !crate::builtin::ordinary(vm, k) {
         return None;
     }
     let name = text::known(vm, k);
@@ -350,7 +385,7 @@ pub fn held(vm: Vm, r: R, name: R) -> Option<Slot> {
     if s.dict {
         let t = vm.extra(r);
         let (e, attrs) = if dict::is(vm, r) {
-            (Some(dict::find(vm, r, dict::key_of(vm, name))).filter(|&e| e != 0)?, 0)
+            (Some(dict::find(vm, r, dict::key_of(vm, name))).filter(|&e| e != 0)?, unlisted(vm, name))
         } else {
             let e = map::find(vm, t, abi::reference(name))?;
             (e, vm.w(e + map::ATTRS))
@@ -360,45 +395,90 @@ pub fn held(vm: Vm, r: R, name: R) -> Option<Slot> {
     position(s, name).map(|i| slot_of(vm, r, s.props[i]))
 }
 
-/// The shape that an ordinary object got when a property was added at its name's home.
+/// What storing something under a name did to an ordinary object.
 #[derive(Clone, Copy, Default)]
 pub struct Grown {
     from: u32,
     name: R,
+    /// The shape that it got, or still has.
     to: u32,
+    /// `EXTRA` and the slot, if the value isn't at its name's home.
+    at: u32,
+    /// Does assigning do the same as defining? Only if nothing that these objects inherit from objects.
+    free: bool,
 }
+pub const GROWN: usize = 1024;
 fn grown(vm: Vm, from: u32, name: R) -> &'static mut Grown {
-    &mut vm.s().grown[(from.wrapping_mul(37) ^ name >> 3) as usize % 256]
+    &mut vm.s().grown[(from.wrapping_mul(37) ^ name >> 3) as usize % GROWN]
 }
 /// `r.name = x` for an ordinary object, if that has been done before or changes nothing but the value.
 #[inline]
 fn quick_put(vm: Vm, r: R, name: R, x: V, define: bool) -> bool {
-    if quick_set(vm, r, abi::reference(name), x) {
-        return true;
-    }
+    quick_set(vm, r, abi::reference(name), x) || again(vm, r, name, x, define)
+}
+/// The same if it's not at home already.
+#[inline]
+pub fn again(vm: Vm, r: R, name: R, x: V, define: bool) -> bool {
     let from = vm.shape(r);
-    let (g, how) = (*grown(vm, from, name), home(vm, name));
-    if g.from != from || g.name != name || !define && vm.w(record(from) + sh::PROTO) != 0 || !fits(how, x) {
+    let g = *grown(vm, from, name);
+    if g.from != from || g.name != name || !define && !g.free || vm.w(r + abi::H_META) & abi::META_ABOVE != 0 {
         return false;
     }
+    if g.at & EXTRA == 0 {
+        let how = home(vm, name);
+        if !fits(how, x) {
+            return false;
+        }
+        save(vm, r + how.0, how.1, how.2, x);
+    } else {
+        let (e, i) = (vm.extra(r), g.at & INDEX);
+        if e == 0 || i >= vm.w(e + 8) {
+            return false;
+        }
+        vm.set_d(e + 16 + 8 * i, x);
+        vm.barrier(e);
+    }
     vm.s().step = g;
-    save(vm, r + how.0, how.1, how.2, x);
     vm.set_w(r, g.to);
     vm.barrier(r);
     true
 }
+/// Remembers that.
+fn learn(vm: Vm, from: u32, name: R, to: u32, at: u32, attrs: u32) {
+    if attrs == unlisted(vm, name) && name != vm.s().names.proto {
+        vm.s().step = Grown { from, name, to, at, free: vm.w(record(from) + sh::PROTO) == 0 };
+        if vm.get::<u8>(record(from) + sh::FLAGS) == 1 {
+            *grown(vm, from, name) = vm.s().step;
+        }
+    }
+}
+/// Do the shape and nothing else say which properties an object has?
+pub fn says(vm: Vm, r: R) -> bool {
+    let s = info(vm, vm.shape(r));
+    vm.kind(r) == Kind::Object && !s.dict && s.error == 0
+}
 /// Nothing lists a property whose name is a symbol.
 fn unlisted(vm: Vm, name: R) -> u32 {
-    if name == vm.s().names.iterator { HIDDEN } else { 0 }
+    if symbol::is(vm, name) { HIDDEN } else { 0 }
+}
+/// What is kept of the attributes that a program gives a property, and the other way around.
+fn kept(vm: Vm, name: R, attrs: u32) -> u32 {
+    if !symbol::is(vm, name) { attrs } else if attrs & HIDDEN != 0 { attrs | UNCOPIED } else { attrs | HIDDEN }
+}
+pub fn given_as(vm: Vm, name: R, attrs: u32) -> u32 {
+    if symbol::is(vm, name) && attrs & UNCOPIED == 0 { attrs & !HIDDEN } else { attrs & !UNCOPIED }
 }
 /// Adds a property that the object doesn't have.
 pub fn add(vm: Vm, r: R, name: R, v: V, attrs: u32) {
-    let attrs = attrs | unlisted(vm, name);
+    let attrs = kept(vm, name, attrs);
+    if proto::is_above(vm, r) {
+        proto::changes(vm, attrs);
+    }
     if info(vm, vm.shape(r)).error != 0 && held(vm, r, name).is_some() {
         take(vm, r, name);
     }
     if dict::is(vm, r) {
-        if attrs == 0 {
+        if attrs == unlisted(vm, name) {
             return dict::add(vm, r, dict::key_of(vm, name), v);
         }
         attributed(vm, r);
@@ -409,6 +489,7 @@ pub fn add(vm: Vm, r: R, name: R, v: V, attrs: u32) {
         to_table(vm, r);
     }
     if info(vm, vm.shape(r)).dict {
+        vm.s().symbolic |= symbol::is(vm, name);
         let (t, e) = map::insert(vm, vm.extra(r), abi::reference(name));
         vm.set_d(e + map::VALUE, v);
         vm.set_w(e + map::ATTRS, attrs);
@@ -420,21 +501,18 @@ pub fn add(vm: Vm, r: R, name: R, v: V, attrs: u32) {
     }
     let how = home(vm, name);
     let rec = record(n);
-    let room = how.0 != NO_HOME && how.0 + how.1.size() <= vm.get::<u16>(rec + sh::SIZE) as u32 && vm.w(rec + sh::ROW + how.0) == 0 && (how.1.size() == 4 || vm.w(rec + sh::ROW + how.0 + 4) == 0);
+    // The home of a name that only has a getter or a setter here may be the home of another property too.
+    let room = attrs & ACCESSOR == 0 && how.0 != NO_HOME && how.0 + how.1.size() <= vm.get::<u16>(rec + sh::SIZE) as u32 && vm.w(rec + sh::ROW + how.0) == 0 && (how.1.size() == 4 || vm.w(rec + sh::ROW + how.0 + 4) == 0);
     if room && fits(how, v) {
         let to = step(vm, n, name, ADD_HOME, attrs);
-        if attrs == 0 && name != vm.s().names.proto {
-            vm.s().step = Grown { from: n, name, to };
-            if vm.get::<u8>(rec + sh::FLAGS) == 1 {
-                *grown(vm, n, name) = vm.s().step;
-            }
-        }
+        learn(vm, n, name, to, 0, attrs);
         save(vm, r + how.0, how.1, how.2, v);
         vm.set_w(r, to);
         return vm.barrier(r);
     }
     let i = s.extras;
     let to = step(vm, n, name, ADD_EXTRA, attrs);
+    learn(vm, n, name, to, EXTRA | i, attrs);
     put_extra(vm, r, i, v);
     vm.set_w(r, to);
 }
@@ -452,191 +530,14 @@ pub fn make_room(vm: Vm, r: R, need: u32) -> R {
         return x;
     }
     let n = need.next_power_of_two().max(4);
+    if proto::is_above(vm, r) {
+        forget(vm);
+    }
     let y = gc::object(vm, shape::EXTRA, 16 + 8 * n);
     vm.set_w(y + 8, n);
     (0..cap).for_each(|k| vm.set_d(y + 16 + 8 * k, vm.d(x + 16 + 8 * k)));
     vm.set_extra(r, y);
     y
-}
-/// How to make objects from a list of names.
-pub struct Form {
-    names: Vec<R>,
-    how: Recipe,
-    places: Vec<Place>,
-}
-/// Makes an object from names and as many values that have been put aside. Objects with the same names in the same
-/// order get the same size, so that they can share a shape.
-pub fn build(vm: Vm, names: &[R], base: usize) -> R {
-    let hash = names.iter().fold(0xCBF2_9CE4u32, |k, &n| (k ^ n).wrapping_mul(0x0100_0193));
-    let known = vm.s().steps.get(Pairs::key(FORMS, hash));
-    if let Some(f) = known.and_then(|i| vm.s().forms.get(i as usize)).filter(|f| f.names == names) {
-        vm.s().form = known.unwrap() as usize;
-        let r = f.how.blank(vm);
-        if vm.s().temps[base..].iter().zip(&f.places).all(|(&v, p)| p.put(vm, r, v)) {
-            return r;
-        }
-    }
-    let ends = names.iter().map(|&n| home(vm, n)).filter(|h| h.0 != NO_HOME).map(|h| h.0 + h.1.size());
-    let size = ends.max().unwrap_or(0).max(16).next_multiple_of(8);
-    let key = Pairs::key(SIZES, size);
-    let n = vm.s().steps.get(key).unwrap_or_else(|| {
-        let n = add_shape(vm, Kind::Object, size, 0, Shape::default());
-        vm.s().steps.set(key, n);
-        n
-    });
-    let r = gc::object(vm, n, size);
-    names.iter().enumerate().for_each(|(i, &name)| define(vm, r, name, vm.s().temps[base + i], 0));
-    // A list that comes again is worth remembering.
-    match known {
-        None => vm.s().steps.set(Pairs::key(FORMS, hash), u32::MAX),
-        Some(u32::MAX) => {
-            if let Some((how, places)) = Recipe::of(vm, r, names.len()) {
-                vm.s().steps.set(Pairs::key(FORMS, hash), vm.s().forms.len() as u32);
-                vm.s().forms.push(Form { names: names.to_vec(), how, places });
-            }
-        }
-        _ => {}
-    }
-    r
-}
-/// Makes an object from an array of arrays that each hold a name and a value, if the names are those that the last one
-/// was made from, in the same order.
-pub fn alike(vm: Vm, list: R) -> Option<R> {
-    let f = vm.s().forms.get(vm.s().form)?;
-    if crate::array::len(vm, list) as usize != f.names.len() {
-        return None;
-    }
-    let r = f.how.blank(vm);
-    for (i, (&name, place)) in f.names.iter().zip(&f.places).enumerate() {
-        let p = crate::array::raw(vm, list, i as u32);
-        if !is_ref(p) || vm.kind(p as R) != Kind::Arr || crate::array::len(vm, p as R) < 2 {
-            return None;
-        }
-        let (k, x) = (crate::array::raw(vm, p as R, 0), crate::array::raw(vm, p as R, 1));
-        let known = k == abi::reference(name) || is_ref(k) && text::is(vm, k as R) && text::is_name(vm, k as R, name);
-        let x = if is_ref(x) { x } else { number(x).to_bits() };
-        if !known || x == EMPTY || !place.put(vm, r, x) {
-            return None;
-        }
-    }
-    Some(r)
-}
-/// Where the objects of one shape have a property.
-#[derive(Clone, Copy)]
-pub struct Place {
-    at: u16,
-    pub store: Store,
-    int: bool,
-    extra: bool,
-    /// In the object, and good for every value.
-    any: bool,
-}
-impl Place {
-    pub fn of(vm: Vm, p: &Prop) -> Place {
-        if p.at & EXTRA != 0 {
-            return Place { at: (16 + 8 * (p.at & INDEX)) as u16, store: Store::Any, int: false, extra: true, any: false };
-        }
-        let (at, store, int) = home(vm, p.name);
-        Place { at: at as u16, store, int, extra: false, any: store == Store::Any && !int }
-    }
-    #[inline(always)]
-    pub fn get(self, vm: Vm, r: R) -> V {
-        load(vm, self.at as u32 + if self.extra { vm.extra(r) } else { r }, self.store)
-    }
-    /// Writes a reference or a double if the place can hold it.
-    #[inline(always)]
-    pub fn put(self, vm: Vm, r: R, v: V) -> bool {
-        if self.any {
-            vm.set_d(r + self.at as u32, v);
-            if is_ref(v) {
-                vm.barrier(r);
-            }
-            return true;
-        }
-        self.put_other(vm, r, v)
-    }
-    fn put_other(self, vm: Vm, r: R, v: V) -> bool {
-        let holder = if self.extra { vm.extra(r) } else { r };
-        let at = holder + self.at as u32;
-        if is_ref(v) {
-            match self.store {
-                Store::Any => vm.set_d(at, v),
-                Store::Ref => vm.set_w(at, v as u32),
-                _ => return false,
-            }
-            vm.barrier(holder);
-            return true;
-        }
-        match self.store {
-            Store::Ref => return false,
-            Store::Any if !self.int => vm.set_d(at, v),
-            Store::F64 => vm.set_d(at, v),
-            _ => match int32(v) {
-                None => return false,
-                Some(n) if self.store == Store::I32 => vm.set_w(at, n as u32),
-                Some(n) => vm.set_d(at, abi::int(n)),
-            },
-        }
-        true
-    }
-}
-/// The names and places that a listing of an object with this shape has, in order. None if the shape doesn't say, or
-/// if there's more to reading them, or to writing the names.
-pub fn places(vm: Vm, n: u32) -> Option<Vec<(R, Place)>> {
-    let s = info(vm, n);
-    if s.dict || s.props.iter().any(|p| p.at & ACCESSOR != 0 && p.at & HIDDEN == 0) {
-        return None;
-    }
-    let list = in_order(vm, n, s.props.clone());
-    let list: Vec<(R, Place)> = list.iter().filter(|p| p.at & HIDDEN == 0).map(|p| (p.name, Place::of(vm, p))).collect();
-    list.iter().all(|p| vm.shape(p.0) == shape::STR1).then_some(list)
-}
-/// Do objects with this shape have a property with this name, or inherit one?
-pub fn finds(vm: Vm, n: u32, name: R) -> bool {
-    let s = info(vm, n);
-    position(s, name).is_some() || !matches!(s.proto, 0 | abi::EMPTY) && lookup(vm, s.proto, name).is_some()
-}
-/// How to make an object like another in one go.
-#[derive(Clone, Copy)]
-pub struct Recipe {
-    shape: u32,
-    size: u32,
-    /// Slots of extra storage.
-    extras: u32,
-}
-impl Recipe {
-    /// The recipe for an object that was built from this many names, and where it has them, unless some were the same
-    /// or it keeps them in a table.
-    pub fn of(vm: Vm, r: R, names: usize) -> Option<(Recipe, Vec<Place>)> {
-        let n = vm.shape(r);
-        let s = info(vm, n);
-        let extras = if s.extras > 0 { s.extras.next_power_of_two().max(4) } else { 0 };
-        let how = Recipe { shape: n, size: vm.get::<u16>(record(n) + sh::SIZE) as u32, extras };
-        (!s.dict && s.props.len() == names).then(|| (how, s.props.iter().map(|p| Place::of(vm, p)).collect()))
-    }
-    /// An object with nothing in its places yet.
-    #[inline(always)]
-    pub fn blank(self, vm: Vm) -> R {
-        let clear = |r: R, n: u32| {
-            let mut k = 8;
-            while k < n {
-                vm.set_d(r + k, 0);
-                k += 8;
-                rarely();
-            }
-        };
-        let mut x = 0;
-        if self.extras > 0 {
-            x = gc::alloc(vm, 16 + 8 * self.extras);
-            vm.set_d(x, shape::EXTRA as u64);
-            clear(x, 16 + 8 * self.extras);
-            vm.set_w(x + 8, self.extras);
-        }
-        let r = gc::alloc(vm, self.size);
-        vm.set_d(r, self.shape as u64 | (x as u64) << 32);
-        clear(r, self.size);
-        r
-    }
 }
 /// Writes to a property the object has, moving it if its home can't hold the value.
 pub fn write(vm: Vm, r: R, name: R, s: Slot, v: V) {
@@ -649,8 +550,17 @@ pub fn write(vm: Vm, r: R, name: R, s: Slot, v: V) {
     }
     s.set(vm, v);
 }
+/// Has an object that is still empty keep in a table what it's about to get from another one's, or from a long list.
+pub fn like(vm: Vm, r: R, from: R) {
+    let tables = |r: R| dict::is(vm, r) || info(vm, vm.shape(r)).dict;
+    let many = if vm.kind(from) == Kind::Object { tables(from) } else { positions(vm, from) > 16 };
+    if many && vm.kind(r) == Kind::Object && !tables(r) && names(vm, r).is_empty() {
+        to_table(vm, r);
+    }
+}
 fn to_table(vm: Vm, r: R) {
     let s = info(vm, vm.shape(r));
+    vm.s().symbolic |= s.symbols;
     let t = map::new_table(vm, (s.props.len() as u32 + 1).next_power_of_two() * 2);
     for &p in &s.props {
         let v = slot_of(vm, r, p).get(vm);
@@ -671,9 +581,10 @@ fn attributed(vm: Vm, r: R) {
     let old = vm.extra(r);
     let t = map::new_table(vm, (vm.w(old + abi::TABLE_LIVE) + 1).next_power_of_two() * 2);
     map::each(vm, old, |e| {
-        let (_, n) = map::insert(vm, t, abi::reference(dict::name(vm, vm.d(e))));
+        let name = dict::name(vm, vm.d(e));
+        let (_, n) = map::insert(vm, t, abi::reference(name));
         vm.set_d(n + map::VALUE, vm.d(e + map::VALUE));
-        vm.set_w(n + map::ATTRS, 0);
+        vm.set_w(n + map::ATTRS, unlisted(vm, name));
     });
     let n = step(vm, vm.shape(r), 0, DICT, 0);
     vm.set_w(r, n);
@@ -685,6 +596,9 @@ pub fn remove(vm: Vm, r: R, name: R) {
     lend(vm, r, name);
 }
 fn take(vm: Vm, r: R, name: R) {
+    if proto::is_above(vm, r) {
+        forget(vm);
+    }
     let s = info(vm, vm.shape(r));
     if dict::is(vm, r) {
         return dict::delete(vm, r, dict::key_of(vm, name));
@@ -706,6 +620,9 @@ fn take(vm: Vm, r: R, name: R) {
     vm.set_w(r, n);
 }
 fn set_attrs(vm: Vm, r: R, name: R, attrs: u32) {
+    if proto::is_above(vm, r) {
+        proto::changes(vm, attrs);
+    }
     if dict::is(vm, r) {
         attributed(vm, r);
     }
@@ -722,6 +639,10 @@ pub fn freeze(vm: Vm, r: R) {
     if !is_plain(vm, r) {
         return;
     }
+    proto::show(vm, r);
+    if proto::is_above(vm, r) {
+        proto::changes(vm, READ_ONLY);
+    }
     if dict::is(vm, r) {
         attributed(vm, r);
     }
@@ -730,6 +651,16 @@ pub fn freeze(vm: Vm, r: R) {
     }
     let n = step(vm, vm.shape(r), 0, CLOSE, READ_ONLY | FIXED);
     vm.set_w(r, n);
+}
+/// Does it have a property that can't just be assigned to?
+pub fn guards(vm: Vm, r: R) -> bool {
+    let odd = |name: R, attrs: u32| attrs & (READ_ONLY | ACCESSOR) != 0 && !private::is(vm, name);
+    let s = info(vm, vm.shape(r));
+    let mut any = s.props.iter().any(|p| odd(p.name, p.at));
+    if s.dict && !dict::is(vm, r) {
+        map::each(vm, vm.extra(r), |e| any |= odd(vm.w(e), vm.w(e + map::ATTRS)));
+    }
+    any
 }
 /// Can no properties be added?
 pub fn is_closed(vm: Vm, r: R) -> bool {
@@ -741,12 +672,12 @@ pub fn is_plain(vm: Vm, r: R) -> bool {
     matches!(vm.kind(r), Kind::Object | Kind::Function)
 }
 pub fn is_object(vm: Vm, r: R) -> bool {
-    !matches!(vm.kind(r), Kind::Oddball | Kind::Str1 | Kind::Str2 | Kind::Rope | Kind::Symbol | Kind::BigInt)
+    crate::proxy::is(vm, r) || !matches!(vm.kind(r), Kind::Oddball | Kind::Str1 | Kind::Str2 | Kind::Rope | Kind::Symbol | Kind::BigInt)
 }
 
 /// The object that holds what a program added to an array or another built-in object, or 0.
-fn added(vm: Vm, r: R) -> R {
-    if matches!(vm.kind(r), Kind::Arr | Kind::Typed | Kind::Map | Kind::Set | Kind::Regex | Kind::Promise | Kind::Builtin) { vm.extra(r) } else { 0 }
+pub fn added(vm: Vm, r: R) -> R {
+    if matches!(vm.kind(r), Kind::Arr | Kind::Typed | Kind::Buffer | Kind::Map | Kind::Set | Kind::WeakMap | Kind::WeakSet | Kind::Regex | Kind::Promise | Kind::Builtin) { vm.extra(r) } else { 0 }
 }
 /// The same, but there is one from now on.
 pub fn adding(vm: Vm, r: R) -> R {
@@ -762,7 +693,7 @@ pub fn names(vm: Vm, r: R) -> Vec<Prop> {
     let s = info(vm, vm.shape(r));
     let mut out: Vec<Prop> = Vec::new();
     if dict::is(vm, r) {
-        dict::names(vm, r, |name| out.push(Prop { name, at: 0 }));
+        dict::names(vm, r, |name| out.push(Prop { name, at: unlisted(vm, name) }));
     } else if s.dict {
         map::each(vm, vm.extra(r), |e| out.push(Prop { name: vm.w(e), at: vm.w(e + map::ATTRS) }));
     } else {
@@ -787,6 +718,22 @@ pub fn listed(vm: Vm, r: R) -> Option<&'static [Prop]> {
     // The list stays where it is, whatever happens to the shapes.
     s.listed.as_ref().map(|l| unsafe { core::slice::from_raw_parts(l.as_ptr(), l.len()) })
 }
+/// The properties named by symbols that a copy gets as well.
+pub fn copied(vm: Vm, r: R) -> Vec<Prop> {
+    symbols(vm, r).into_iter().filter(|p| p.at & UNCOPIED == 0).collect()
+}
+/// All of an object's own.
+pub fn symbols(vm: Vm, r: R) -> Vec<Prop> {
+    let r = if is_plain(vm, r) { r } else { added(vm, r) };
+    if r == 0 {
+        return Vec::new();
+    }
+    let s = info(vm, vm.shape(r));
+    if !(s.symbols || s.dict && vm.s().symbolic) {
+        return Vec::new();
+    }
+    names(vm, r).into_iter().filter(|p| symbol::is(vm, p.name)).collect()
+}
 /// What a property on such a list holds. `None` if a function has to say so.
 pub fn value_of(vm: Vm, r: R, p: Prop) -> Option<V> {
     (p.at & ACCESSOR == 0).then(|| slot_of(vm, r, p).get(vm))
@@ -802,7 +749,8 @@ fn in_order(vm: Vm, shape: u32, mut out: Vec<Prop>) -> Vec<Prop> {
     }
     out
 }
-/// The number that a name is the usual way of writing, if it can be an array index.
+/// The number that a name is the usual way of writing, if it can be an array index. A symbol has an address where a string
+/// has its length, which is never this short.
 pub fn index(vm: Vm, name: R) -> Option<u32> {
     let n = text::len(vm, name);
     if n == 0 || n > 10 {
@@ -816,18 +764,25 @@ pub fn index(vm: Vm, name: R) -> Option<u32> {
     (x < u32::MAX as u64).then_some(x as u32)
 }
 
+/// What an object inherits from: zero for what every object of its kind does, and `EMPTY` for nothing.
+#[inline]
 pub fn proto(vm: Vm, r: R) -> R {
-    info(vm, vm.shape(r)).proto
-}
-/// The name of the class that made an object, or 0.
-pub fn class_name(vm: Vm, r: R) -> R {
-    class_from(vm, proto(vm, r))
+    match info(vm, vm.shape(r)).proto {
+        abi::INSIDE => proto::inside(vm, r),
+        p => p,
+    }
 }
 /// The name of the class with this prototype, or else of what it inherits from.
 pub fn class_from(vm: Vm, mut p: R) -> R {
-    while p != 0 {
-        if let Some(c) = vm.s().classes.iter().find(|c| c.0 == p) {
-            return c.1;
+    while p != 0 && p != abi::EMPTY {
+        if let Some(c) = vm.s().classes.iter().find(|c| c.at == p && text::len(vm, c.name) > 0) {
+            return c.name;
+        }
+        if let Some(f) = own(vm, p, vm.s().names.constructor).filter(|s| s.attrs & ACCESSOR == 0).map(|s| s.get(vm)).filter(|&f| crate::callable(vm, f)) {
+            let name = function_name(vm, f as R) as R;
+            if text::len(vm, name) > 0 {
+                return name;
+            }
         }
         p = proto(vm, p);
     }
@@ -859,6 +814,14 @@ pub fn listed_by(vm: Vm, v: V) -> bool {
             _ => vm.s().names.iterator != 0 && lookup(vm, v as R, vm.s().names.iterator).is_some_and(|s| s.attrs & ACCESSOR != 0 || !nullish(s.get(vm))),
         }
 }
+/// The built-in class whose methods such an object has.
+fn class_of(vm: Vm, r: R) -> &'static str {
+    match vm.kind(r) {
+        Kind::Object if error_kind(vm, r).is_some() => "Error",
+        Kind::Object => "Object",
+        _ => "Function",
+    }
+}
 /// `v.name`, where the name is an atom.
 pub fn get(vm: Vm, v: V, name: R) -> Res<V> {
     if !is_ref(v) {
@@ -869,15 +832,17 @@ pub fn get(vm: Vm, v: V, name: R) -> Res<V> {
     let class = match vm.kind(r) {
         Kind::Object if let Some(x) = quick_get(vm, r, abi::reference(name)) => return Ok(x),
         Kind::Function if tells(vm, r, name) => return Ok(about(vm, r, name)),
+        Kind::Function if name == n.prototype => return Ok(if proto::has(vm, r) { proto::read(vm, r) } else { own(vm, r, name).map_or(UNDEF, |s| s.get(vm)) }),
         Kind::Object | Kind::Function => {
             if let Some(s) = lookup(vm, r, name) {
                 let x = s.get(vm);
                 return if s.attrs & ACCESSOR != 0 { getter(vm, x, v) } else { Ok(x) };
             }
-            if proto(vm, r) == abi::EMPTY {
+            if proto::rootless(vm, r) {
                 return Ok(UNDEF);
             }
-            if vm.kind(r) == Kind::Object { "Object" } else { "Function" }
+            no_characters(vm, r, name);
+            class_of(vm, r)
         }
         Kind::Str1 | Kind::Str2 | Kind::Rope => {
             if name == n.length {
@@ -916,19 +881,31 @@ pub fn get(vm: Vm, v: V, name: R) -> Res<V> {
             Some(x) => return Ok(x),
             None => "RegExp",
         },
+        Kind::Buffer => match crate::typed::get(vm, r, name) {
+            Some(x) => return Ok(x),
+            None => "ArrayBuffer",
+        },
         Kind::Builtin if name == n.name => return Ok(function_name(vm, r)),
         Kind::Builtin if name == n.length => return Ok(abi::int(abi::expects(crate::builtin::name(vm.w(r + 8))))),
+        Kind::Builtin if name == n.prototype && !abi::is_class(crate::builtin::name(vm.w(r + 8))) => return Ok(if added(vm, r) == 0 { UNDEF } else { own(vm, added(vm, r), name).map_or(UNDEF, |s| s.get(vm)) }),
         Kind::Builtin => {
             let mine = added(vm, r);
-            if mine == 0 || own(vm, mine, name).is_none() {
+            if !symbol::is(vm, name) && (mine == 0 || own(vm, mine, name).is_none()) {
                 if let Some(x) = crate::builtin::of_class(vm, r, name) {
                     return Ok(x);
                 }
             }
             "Function"
         }
+        Kind::Standard => return Ok(crate::standard::get(vm, r, name)),
+        Kind::WeakMap => "WeakMap",
+        Kind::WeakSet => "WeakSet",
         Kind::Promise => "Promise",
         Kind::Iter | Kind::Generator => "Iterator",
+        Kind::Stream => "AsyncGenerator",
+        Kind::Symbol if name == n.description => return Ok(symbol::about(vm, r)),
+        Kind::Symbol => "Symbol",
+        Kind::Oddball => "Boolean",
         _ => "Object",
     };
     match added(vm, r) {
@@ -941,15 +918,82 @@ pub fn get(vm: Vm, v: V, name: R) -> Res<V> {
     }
     Ok(inherited(vm, v, class, name))
 }
+/// Which of the language's own classes written in JavaScript made an object.
+pub fn native(vm: Vm, r: R) -> Option<&'static str> {
+    let n = if vm.kind(r) == Kind::Object { info(vm, vm.shape(r)).native as u32 } else { 0 };
+    (n != 0 && n & abi::NATIVE_ABOVE == 0).then(|| abi::NATIVE[n as usize - 1])
+}
+/// Is this what `new String` makes?
+pub fn is_text(vm: Vm, r: R) -> bool {
+    vm.kind(r) == Kind::Object && info(vm, vm.shape(r)).native == abi::NATIVE_TEXT
+}
+/// Stops if the program asks for a character of such an object as its property, or for all its properties if there's no
+/// name. Then its length counts too.
+#[inline]
+pub fn no_characters(vm: Vm, r: R, name: R) {
+    if is_text(vm, r) && (name == 0 || index(vm, name).is_some()) {
+        crate::sys::unsupported("the characters or the length of an object that `new String` made as its properties")
+    }
+}
+/// Which of them something is, or the objects that it made inherit from.
+pub fn native_class(vm: Vm, r: R) -> Option<&'static str> {
+    let n = if matches!(vm.kind(r), Kind::Object | Kind::Function) { info(vm, vm.shape(r)).native as u32 } else { 0 };
+    (n & abi::NATIVE_ABOVE != 0).then(|| abi::NATIVE[(n & !abi::NATIVE_ABOVE) as usize - 1])
+}
+/// What an object is about that `native` says something of.
+pub fn inner(vm: Vm, r: R) -> V {
+    own(vm, r, info(vm, vm.shape(r)).made).unwrap().get(vm)
+}
+/// What a value has under `Symbol.toStringTag` without any help from the program.
+pub fn standard_tag(vm: Vm, v: V) -> Option<R> {
+    let mut r = v as R;
+    while is_ref(v) && vm.kind(r) == Kind::Object {
+        if let Some(name) = native_class(vm, r).filter(|_| abi::has_tag(info(vm, vm.shape(r)).native & !(abi::NATIVE_ABOVE as u8))) {
+            return Some(text::new(vm, name));
+        }
+        r = proto(vm, r);
+        if r == 0 || r == EMPTY as R {
+            return None;
+        }
+    }
+    let name = match if is_ref(v) { vm.kind(r) } else { Kind::Free } {
+        Kind::Map => "Map",
+        Kind::Set => "Set",
+        Kind::WeakMap => "WeakMap",
+        Kind::WeakSet => "WeakSet",
+        Kind::Promise => "Promise",
+        Kind::Symbol => "Symbol",
+        Kind::Buffer => "ArrayBuffer",
+        Kind::Standard => crate::standard::tag(vm, r)?,
+        Kind::Typed => abi::TYPED_NAMES[(vm.shape(r) - shape::TYPED) as usize],
+        Kind::Iter | Kind::Generator | Kind::Stream => map::tag(vm, r),
+        Kind::Function if told(vm, r).2 == abi::FN_ASYNC => "AsyncFunction",
+        Kind::Function if told(vm, r).2 == abi::FN_GENERATOR => "GeneratorFunction",
+        Kind::Function if told(vm, r).2 == abi::FN_STREAM => "AsyncGeneratorFunction",
+        _ => return None,
+    };
+    Some(text::new(vm, name))
+}
 /// What a value has from the built-in class that it belongs to.
 fn inherited(vm: Vm, v: V, class: &str, name: R) -> V {
+    if let ("Error", Some(x)) = (class, if class == "Error" { bequest(vm, v as R, name) } else { None }) {
+        return x;
+    }
+    if name == vm.s().names.tag {
+        return standard_tag(vm, v).map_or(UNDEF, abi::reference);
+    }
+    // Only generators can be told to stop, or to throw.
+    if class == "Iterator" && vm.kind(v as R) == Kind::Iter && !symbol::is(vm, name) && ["return", "throw"].iter().any(|n| text::text(vm, name).iter().eq(n.encode_utf16())) {
+        return UNDEF;
+    }
     if name == vm.s().names.constructor {
         let (r, kind) = (v as R, if is_ref(v) { vm.kind(v as R) } else { Kind::Free });
         let class = match kind {
             Kind::Typed => abi::TYPED_NAMES[(vm.shape(r) - shape::TYPED) as usize],
             Kind::Object => error_kind(vm, r).map_or(class, |k| abi::ERRORS[k]),
             Kind::Oddball => "Boolean",
-            Kind::Function if matches!(told(vm, r).2, abi::FN_ASYNC | abi::FN_GENERATOR) => crate::sys::unsupported("the constructor of this kind of function"),
+            Kind::Symbol => "Symbol",
+            Kind::Function if matches!(told(vm, r).2, abi::FN_ASYNC | abi::FN_GENERATOR | abi::FN_STREAM) => crate::sys::unsupported("the constructor of this kind of function"),
             _ => class,
         };
         if let Some(x) = crate::builtin::class_named(vm, class) {
@@ -980,15 +1024,22 @@ pub fn told(vm: Vm, f: R) -> (R, u32, u32) {
     (name, how & 0xFFFF, how >> 16)
 }
 fn about(vm: Vm, f: R, name: R) -> V {
+    if told(vm, f).2 == abi::FN_BOUND {
+        crate::sys::unsupported("the name and the `length` of a function that `bind` gave");
+    }
     if name == vm.s().names.length { abi::int(told(vm, f).1 as i32) } else { function_name(vm, f) }
 }
 pub fn function_name(vm: Vm, f: R) -> V {
     if vm.kind(f) == Kind::Builtin {
-        let n = crate::builtin::name(vm.w(f + 8)).rsplit(['.', '#']).next().unwrap();
+        let n = match crate::builtin::name(vm.w(f + 8)) {
+            "Function.prototype" => "",
+            n => n.rsplit(['.', '#']).next().unwrap(),
+        };
         let r = text::new(vm, n);
         return abi::reference(text::atom(vm, r));
     }
     match told(vm, f).0 {
+        _ if told(vm, f).2 == abi::FN_BOUND => crate::sys::unsupported("the name of a function that `bind` gave"),
         0 => crate::sys::unsupported("the name of a function that gets it from an expression"),
         n => abi::reference(n),
     }
@@ -1001,7 +1052,9 @@ pub fn set(vm: Vm, v: V, name: R, x: V, define: bool) -> Res<()> {
     let r = v as R;
     match vm.kind(r) {
         Kind::Object if quick_put(vm, r, name, x, define) => return Ok(()),
+        Kind::Object if is_text(vm, r) => no_characters(vm, r, name),
         Kind::Function if !define && tells(vm, r, name) => return fail::fixed(vm, v, name, false),
+        Kind::Function if name == vm.s().names.prototype && proto::assign(vm, r, x)? => return Ok(()),
         Kind::Object | Kind::Function => {}
         Kind::Arr | Kind::Typed => {
             if let Some(i) = index(vm, name) {
@@ -1017,9 +1070,11 @@ pub fn set(vm: Vm, v: V, name: R, x: V, define: bool) -> Res<()> {
         }
         Kind::Map | Kind::Set if name == vm.s().names.size => return fail::fixed(vm, v, name, true),
         Kind::Regex if crate::regex::set(vm, r, name, x)? => return Ok(()),
-        Kind::Regex | Kind::Map | Kind::Set | Kind::Promise | Kind::Builtin => return set_added(vm, v, name, x),
+        Kind::Regex | Kind::Map | Kind::Set | Kind::WeakMap | Kind::WeakSet | Kind::Promise | Kind::Builtin | Kind::Buffer => return set_added(vm, v, name, x),
         Kind::Oddball if nullish(v) => return fail::nullish(vm, v, Some(abi::reference(name)), true),
-        Kind::Oddball | Kind::Str1 | Kind::Str2 | Kind::Rope => return fail::on_primitive(vm, v, name),
+        Kind::Oddball | Kind::Str1 | Kind::Str2 | Kind::Rope | Kind::Symbol => return fail::on_primitive(vm, v, name),
+        Kind::Iter | Kind::Generator | Kind::Stream if name == vm.s().names.tag => return fail::fixed(vm, v, name, false),
+        Kind::Standard => crate::sys::unsupported("changing what a built-in class has for its instances"),
         _ => crate::sys::unsupported("adding properties to this kind of object"),
     }
     match if define { own(vm, r, name) } else { lookup(vm, r, name) } {
@@ -1034,18 +1089,35 @@ pub fn set(vm: Vm, v: V, name: R, x: V, define: bool) -> Res<()> {
         }
         _ => {}
     }
+    let from = vm.shape(r);
     match own(vm, r, name) {
         Some(s) if define && s.attrs & !unlisted(vm, name) != 0 => self::define(vm, r, name, x, 0),
-        Some(s) => write(vm, r, name, s, x),
+        Some(s) => {
+            write(vm, r, name, s, x);
+            if s.holder != r && vm.kind(r) == Kind::Object && !info(vm, from).dict {
+                learn(vm, from, name, from, EXTRA | (s.at - s.holder - 16) / 8, s.attrs);
+            }
+        }
         None if info(vm, vm.shape(r)).closed => return fail::fail(vm, fail::TYPE, &[Say::Text("Cannot add property "), Say::Value(abi::reference(name)), Say::Text(", object is not extensible")]),
         None if name == vm.s().names.proto && !define => crate::sys::unsupported("changing the prototype of an object"),
+        None if name == vm.s().names.tag && !define && standard_tag(vm, v).is_some() => return fail::fixed(vm, v, name, false),
         None => add(vm, r, name, x, 0),
+    }
+    let g = grown(vm, from, name);
+    if !define && g.from == from && g.name == name && proto::is_clear(vm, from) {
+        g.free = true;
     }
     Ok(())
 }
 /// A named property of an array or another built-in object.
 fn set_added(vm: Vm, v: V, name: R, x: V) -> Res<()> {
     let r = adding(vm, v as R);
+    if name == vm.s().names.tag && standard_tag(vm, v).is_some() && own(vm, r, name).is_none() {
+        return fail::fixed(vm, v, name, vm.kind(v as R) == Kind::Typed);
+    }
+    if matches!(vm.kind(v as R), Kind::Typed | Kind::Buffer) && crate::typed::get(vm, v as R, name).is_some() {
+        return fail::fixed(vm, v, name, !text::text(vm, name).same(text::Text::One(b"BYTES_PER_ELEMENT")));
+    }
     match own(vm, r, name) {
         Some(s) if s.attrs & READ_ONLY != 0 => fail::fixed(vm, v, name, false),
         Some(s) => {
@@ -1056,14 +1128,17 @@ fn set_added(vm: Vm, v: V, name: R, x: V) -> Res<()> {
     }
 }
 /// The same for one place in the program. If all it took was a step from one shape to another, compiled code does that by
-/// itself from then on. Whether anything objects depends on the first shape alone: no program can change a prototype.
+/// itself from then on. Whether anything objects depends on the first shape alone, or `proto::is_clear` says no.
 pub fn set_here(vm: Vm, v: V, name: R, x: V, define: bool, place: R) -> Res<()> {
     let from = if is_ref(v) { vm.shape(v as R) } else { 0 };
     vm.s().step = Grown::default();
     set(vm, v, name, x, define)?;
     let g = vm.s().step;
-    if from != 0 && g.from == from && g.name == name && g.to == vm.shape(v as R) {
+    if from != 0 && g.from == from && g.name == name && g.at & EXTRA == 0 && g.to == vm.shape(v as R) && !proto::is_above(vm, v as R) && (define || proto::is_clear(vm, from)) {
         let at = place + 8 * (from % abi::STEPS);
+        if vm.w(at) == 0 {
+            vm.s().places.push(place);
+        }
         vm.set_w(at, from);
         vm.set_w(at + 4, g.to);
     }
@@ -1071,10 +1146,10 @@ pub fn set_here(vm: Vm, v: V, name: R, x: V, define: bool, place: R) -> Res<()> 
 }
 /// Defines a property with attributes, replacing any that's there.
 pub fn define(vm: Vm, r: R, name: R, v: V, attrs: u32) {
-    let attrs = attrs | unlisted(vm, name);
     match own(vm, r, name) {
         Some(s) => {
             write(vm, r, name, s, v);
+            let attrs = kept(vm, name, attrs);
             if attrs != s.attrs {
                 set_attrs(vm, r, name, attrs);
             }
@@ -1149,7 +1224,8 @@ pub fn added_names(vm: Vm, r: R) -> Vec<Prop> {
 /// Does the object itself have this property?
 pub fn has_own(vm: Vm, r: R, name: R) -> bool {
     if is_plain(vm, r) {
-        return own(vm, r, name).is_some() || tells(vm, r, name);
+        no_characters(vm, r, if name == vm.s().names.length { 0 } else { name });
+        return own(vm, r, name).is_some() || tells(vm, r, name) || name == vm.s().names.prototype && proto::has(vm, r);
     }
     if let (Kind::Arr | Kind::Typed, Some(i)) = (vm.kind(r), index(vm, name)) {
         return i < vm.w(r + abi::ARR_LEN) && crate::array::raw(vm, r, i) != EMPTY;
@@ -1162,8 +1238,19 @@ pub fn has_own(vm: Vm, r: R, name: R) -> bool {
         || match vm.kind(r) {
             Kind::Arr | Kind::Str1 | Kind::Str2 | Kind::Rope => name == vm.s().names.length,
             Kind::Regex => name == vm.s().names.last_index,
+            Kind::Standard => crate::standard::has_own(vm, r, name),
+            Kind::Builtin if crate::builtin::name(vm.w(r + 8)) == "Function.prototype" => crate::standard::lists(vm, abi::own_names("Function"), name),
+            Kind::Builtin => name == vm.s().names.name || name == vm.s().names.length || !symbol::is(vm, name) && crate::builtin::of_class(vm, r, name).is_some(),
             _ => false,
         }
+}
+/// Is this a property that loops over the object visit?
+pub fn is_listed(vm: Vm, r: R, name: R) -> bool {
+    if index(vm, name).is_some() && positions(vm, r) > 0 {
+        return has_own(vm, r, name);
+    }
+    let x = if is_plain(vm, r) { r } else { added(vm, r) };
+    x != 0 && own(vm, x, name).is_some_and(|s| given_as(vm, name, s.attrs) & HIDDEN == 0)
 }
 /// Deletes a property that something other than its shape or table holds.
 pub fn remove_added(vm: Vm, r: R, name: R) {
@@ -1175,8 +1262,13 @@ pub fn remove_added(vm: Vm, r: R, name: R) {
 pub fn has(vm: Vm, v: V, name: R) -> Res<bool> {
     let r = v as R;
     if is_plain(vm, r) {
-        let class = if vm.kind(r) == Kind::Object { "Object" } else { "Function" };
-        return Ok(lookup(vm, r, name).is_some() || tells(vm, r, name) || proto(vm, r) != abi::EMPTY && crate::builtin::knows(vm, class, name));
+        no_characters(vm, r, name);
+        let class = class_of(vm, r);
+        if name == vm.s().names.prototype && class == "Function" {
+            return Ok(has_own(vm, r, name));
+        }
+        let tagged = || name == vm.s().names.tag && standard_tag(vm, v).is_some();
+        return Ok(lookup(vm, r, name).is_some() || has_own(vm, r, name) || bequest(vm, r, name).is_some() || !proto::rootless(vm, r) && (crate::builtin::knows(vm, class, name) || tagged()));
     }
     if has_own(vm, r, name) {
         return Ok(true);
@@ -1189,13 +1281,14 @@ pub fn has(vm: Vm, v: V, name: R) -> Res<bool> {
 
 /// A property key: an atom for the name a value stands for.
 pub fn key(vm: Vm, k: V) -> Res<R> {
-    if is_ref(k) && text::is(vm, k as R) {
+    if is_ref(k) && (text::is(vm, k as R) || symbol::is(vm, k as R)) {
         return Ok(text::atom(vm, k as R));
     }
     if let Some(n) = if is_ref(k) { None } else { int32(k) } {
         return Ok(number_name(vm, n));
     }
-    let s = crate::ops::to_str(vm, k)?;
+    let k = crate::ops::primitive(vm, k, true)?;
+    let s = if is_ref(k) && symbol::is(vm, k as R) { k as R } else { crate::ops::to_str(vm, k)? };
     Ok(text::atom(vm, s))
 }
 /// The atom for a whole number.
@@ -1231,16 +1324,20 @@ fn error_name(vm: Vm, kind: usize) -> R {
     let n = &vm.s().names;
     [n.error, n.type_error, n.range_error, n.reference_error, n.syntax_error, n.eval_error, n.uri_error][kind]
 }
+/// What an error inherits under a name from its built-in class.
+fn bequest(vm: Vm, e: R, name: R) -> Option<V> {
+    let n = &vm.s().names;
+    match error_kind(vm, e) {
+        Some(k) if name == n.name => Some(abi::reference(error_name(vm, k))),
+        Some(_) if name == n.message => Some(abi::reference(n.empty)),
+        _ => None,
+    }
+}
 /// Gives an error what it inherits under a name, unless its own class has something else there.
 fn lend(vm: Vm, e: R, name: R) {
-    let n = &vm.s().names;
-    let x = match error_kind(vm, e) {
-        Some(k) if name == n.name => error_name(vm, k),
-        Some(_) if name == n.message => n.empty,
-        _ => return,
-    };
-    if proto(vm, e) == 0 || lookup(vm, proto(vm, e), name).is_none() {
-        add(vm, e, name, abi::reference(x), HIDDEN | LENT);
+    let (n, s) = (&vm.s().names, info(vm, vm.shape(e)));
+    if let Some(x) = bequest(vm, e, name).filter(|_| !(s.named && name == n.name || s.told && name == n.message)) {
+        add(vm, e, name, x, HIDDEN | LENT);
     }
 }
 /// What filling in an error of some shape did, with a message or without one: where its stack, message and name are.
@@ -1256,9 +1353,12 @@ pub fn init_error(vm: Vm, e: R, kind: i32, message: V) {
     let (name, given, from) = (error_name(vm, kind as usize), message != UNDEF, vm.shape(e));
     let m = if given { crate::ops::to_str(vm, message).unwrap_or(n.empty) } else { n.empty };
     let (m, end) = (text::flat(vm, m), Text::One(b"\n    at <native code>"));
+    // Its class can have given it another name.
+    let given_name = Some(proto(vm, e)).filter(|&p| p != 0 && info(vm, from).named).and_then(|p| lookup(vm, p, n.name)).map(|s| s.get(vm));
+    let title = given_name.filter(|&x| crate::ops::is_str(vm, x)).map_or(name, |x| text::flat(vm, x as R));
     let stack = match text::len(vm, m) {
-        0 => text::joined(vm, &[text::text(vm, name), end]),
-        _ => text::joined(vm, &[text::text(vm, name), Text::One(b": "), text::text(vm, m), end]),
+        0 => text::joined(vm, &[text::text(vm, title), end]),
+        _ => text::joined(vm, &[text::text(vm, title), Text::One(b": "), text::text(vm, m), end]),
     };
     if let Some(f) = vm.s().errors.iter().find(|f| f.from == from && f.given == given) {
         for (p, x) in f.places.into_iter().zip([stack, m, name]) {

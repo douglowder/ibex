@@ -23,6 +23,7 @@ oxc_span = "0.158"
 oxc_syntax = "0.158"
 rustc-hash = "2"
 smallvec = "1"
+unicode-properties = "=0.1.4"
 
 [profile.release]
 opt-level = 3

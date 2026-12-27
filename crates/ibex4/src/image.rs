@@ -18,6 +18,7 @@ pub struct Image {
     /// The homes of names that are one byte, which the runtime makes the strings for.
     pub homes: Vec<u32>,
     pub order: Vec<Atom>,
+    pub symbols: Vec<u32>,
     /// Built-in functions called by name.
     pub called: Vec<Bi>,
     /// Functions that the runtime may call because a built-in that it runs is given them.
@@ -27,13 +28,20 @@ pub struct Image {
     /// Sets of characters, and the table each is in.
     classes: Vec<([u32; 8], u32)>,
     pub patterns: Vec<Native>,
+    /// Where the program stops, because something isn't supported yet.
+    pub stops: Vec<(u32, String)>,
+    /// Where it does if a JSON text has something that the program doesn't put there, and the types that say what it does.
+    pub checks: Vec<u32>,
+    pub adopts: u32,
 }
-/// A pattern that has machine code: its source and flags, how many groups it has, and its function.
+/// A pattern that has machine code: its source and flags, how many groups it has, its function, and the one for text with
+/// two bytes per character.
 pub struct Native {
     pub source: Atom,
     pub flags: Flags,
     pub groups: usize,
     pub f: FnId,
+    pub wide: Option<FnId>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Fixed {
@@ -95,6 +103,17 @@ impl Image {
             return r;
         }
         let home = l.homes.get(&a).map_or(abi::IS_ATOM | abi::NO_HOME, |h| h.word());
+        if let Some(s) = atoms.symbol(a) {
+            let about = s.about.as_ref().map_or(abi::EMPTY, |t| self.text(atoms, l, t));
+            let r = self.put(&[0; abi::SYM_SIZE as usize]);
+            let hash = abi::hash_key(abi::reference(r));
+            for (at, x) in [(abi::H_SHAPE, abi::shape::SYMBOL), (abi::H_META, abi::META_OLD), (abi::SYM_ABOUT, about), (abi::STR_HASH, hash), (abi::STR_HOME, home | abi::ASKED | abi::ORDINARY), (abi::SYM_SHARED, s.shared as u32)] {
+                self.write(r + at, x);
+            }
+            self.symbols.push(r);
+            self.atoms.insert(a, r);
+            return r;
+        }
         let private = l.privates.get(&a).copied();
         let r = self.string(atoms.bytes(a), home | private.unwrap_or(0));
         self.atoms.insert(a, r);
@@ -210,6 +229,12 @@ impl Image {
     pub fn place(&mut self) -> u32 {
         self.store(&[0; 8 * abi::STEPS as usize])
     }
+    /// The same for a place that reads a property.
+    pub fn reader(&mut self) -> u32 {
+        let mut all = [0; abi::place::SIZE as usize];
+        all[abi::place::NOTHING as usize..][..8].copy_from_slice(&(abi::TAG_REF | abi::UNDEF as u64).to_le_bytes());
+        self.store(&all)
+    }
     /// It's there as the storage of numbers: the collector goes over all objects here one after the other, but has
     /// nothing to find in this one.
     fn store(&mut self, bytes: &[u8]) -> u32 {
@@ -242,6 +267,6 @@ impl Image {
     }
     pub fn builtin(&mut self, b: Bi) -> u32 {
         debug_assert!((b.0 as usize) < NAMES.len());
-        self.object(Fixed::Builtin(b), abi::shape::BUILTIN, 16)
+        self.object(Fixed::Builtin(b), if b.standard().is_some() { abi::shape::STANDARD } else { abi::shape::BUILTIN }, 16)
     }
 }

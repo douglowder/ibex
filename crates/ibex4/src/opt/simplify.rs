@@ -100,6 +100,16 @@ impl<'a> Values<'a> {
             },
             Op::Cmp(c, r) => {
                 let (x, y) = (a[0], a[1]);
+                // See LLP 0038.021 §3 — equality after a successful tag test.
+                if self.intcmp && matches!(c, Cc::Eq | Cc::Ne) && r == Rep::AnyI && !self.f.b(self.b).cold {
+                    for (a, b) in [(x, y), (y, x)] {
+                        let Some(w) = super::intphi::word(self.f, b) else { continue };
+                        if self.f.rep(a) == Rep::AnyI && self.is_tagged(a, Tag::Int) {
+                            let i = self.e(Op::Conv(Conv::Low), &[a], Rep::I32);
+                            return Now(Op::Cmp(c, Rep::I32), smallvec![i, w]);
+                        }
+                    }
+                }
                 match (self.f.int(x), self.f.int(y)) {
                     (Some(p), Some(q)) => self.bool(fold::test(c, r, p, q)),
                     (_, Some(q)) => Now(Op::CmpK(c, r, q), smallvec![x]),
@@ -359,6 +369,11 @@ impl<'a> Values<'a> {
                 }
             }
             Op::Conv(Conv::F2Bits) if even && bits_tag(k) != Tag::Double => self.bool(c == Cc::Ne),
+            // The sign of a double made from an integer, which is never minus zero.
+            Op::Conv(Conv::F2Bits) if c == Cc::Lt && k == 0 && matches!(self.f.op(a[0]), Op::Conv(Conv::I2F | Conv::L2F)) => {
+                let n = self.f.args(a[0])[0];
+                Now(Op::CmpK(c, self.f.rep(n), 0), smallvec![n])
+            }
             Op::Char if even => match code(k) {
                 Some(n) => Now(Op::CmpK(c, Rep::I32, n), a),
                 None => self.bool(c == Cc::Ne),
@@ -405,6 +420,13 @@ impl<'a> Values<'a> {
         }
         if let Some(b) = self.known(c) {
             return Is(if b { x } else { y });
+        }
+        // Zero in place of zero.
+        if self.f.int(x) == Some(0) && self.f.op(c) == &Op::A(Alu::And) {
+            let same = |n: V| n == y || matches!(self.f.op(y), Op::Conv(Conv::Sext | Conv::Zext)) && self.f.args(y)[0] == n;
+            if self.f.args(c).iter().any(|&c| matches!(self.f.op(c), Op::CmpK(Cc::Eq, _, 0)) && same(self.f.args(c)[0])) {
+                return Is(y);
+            }
         }
         if let Some(d) = self.under(c, &Op::Not) {
             return Now(Op::Sel, smallvec![d, y, x]);
@@ -717,7 +739,7 @@ impl<'a> Values<'a> {
                 p.map_or(Keep, Is)
             }
             (Conv::Sext, _) if self.f.rep(x) == Rep::I32 && self.range(x).0 >= 0 => Now(Op::Conv(Conv::Zext), smallvec![x]),
-            (Conv::Sext | Conv::Zext, Op::Conv(Conv::Low)) if self.f.rep(a[0]) == Rep::I64 && self.f.rep(x) == Rep::I32 => {
+            (Conv::Sext | Conv::Zext, Op::Conv(Conv::Low) | Op::Copy) if self.f.rep(a[0]) == Rep::I64 && self.f.rep(x) == Rep::I32 => {
                 let r = self.range(a[0]);
                 if r.0 >= if c == Conv::Sext { i32::MIN as i64 } else { 0 } && r.1 <= i32::MAX as i64 { as_rep(self, a[0]) } else { Keep }
             }

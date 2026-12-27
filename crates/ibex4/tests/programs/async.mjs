@@ -8,8 +8,9 @@ function flush(name) {
   console.log(name + ': ' + out.join(' '));
   out = [];
 }
-const later = (ms, x) => new Promise((resolve) => setTimeout(() => resolve(x), ms));
-const fails = (ms, m) => new Promise((_, reject) => setTimeout(() => reject(new Error(m)), ms));
+// On a busy machine, timers only a millisecond apart don't always go off in order, not even in Node.
+const later = (ms, x) => new Promise((resolve) => setTimeout(() => resolve(x), ms * 20));
+const fails = (ms, m) => new Promise((_, reject) => setTimeout(() => reject(new Error(m)), ms * 20));
 
 // ----- what comes first -----
 async function steps(name, n) {
@@ -474,3 +475,11 @@ setTimeout(async () => {
   console.log('the end');
 }, 1);
 new Promise((resolve) => resolve(1)).then(() => console.log('before that'));
+// What a function sets going between two waits comes before what follows the second.
+{
+  let go;
+  const p = new Promise((yes) => { go = yes; });
+  p.then(() => console.log("told"));
+  const f = async () => { await 1; go(5); await 2; console.log("went on"); };
+  await f();
+}

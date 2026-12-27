@@ -9,8 +9,9 @@ use crate::vm::*;
 use crate::{fail, gc, object, sys, unwind};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use ibex4_abi::{self as abi, FULFILLED, Kind, PROMISE_NEXT as NEXT, PROMISE_STATE as STATE, PROMISE_VALUE as VALUE, REJECTED, shape, vm as at};
+use ibex4_abi::{self as abi, FULFILLED, Kind, PROMISE_STATE as STATE, PROMISE_VALUE as VALUE, REJECTED, shape, vm as at};
 
+pub const NEXT: u32 = abi::PROMISE_NEXT;
 /// Beside its state: something will see it if the promise fails.
 const HANDLED: u32 = 4;
 /// Its `resolve` or `reject` was called, so calling either again does nothing.
@@ -18,9 +19,9 @@ const LOCKED: u32 = 8;
 
 // What `then` adds to a promise's list: the one that came before it, the promise that `then` gave, and the functions for
 // an answer and for an error. Anything but a function there passes on what came.
-const DERIVED: u32 = 12;
-const DONE: u32 = 16;
-const FAILED: u32 = 24;
+pub const DERIVED: u32 = 12;
+pub const DONE: u32 = 16;
+pub const FAILED: u32 = 24;
 pub const REACTION_SIZE: u32 = 32;
 
 struct Job {
@@ -70,12 +71,12 @@ pub fn new(vm: Vm) -> R {
     gc::object(vm, shape::PROMISE, abi::PROMISE_SIZE)
 }
 fn is_promise(vm: Vm, v: V) -> bool {
-    is_ref(v) && vm.kind(v as R) == Kind::Promise
+    is_ref(v) && vm.shape(v as R) == shape::PROMISE
 }
 fn callable(vm: Vm, v: V) -> bool {
     is_ref(v) && matches!(vm.kind(v as R), Kind::Function | Kind::Builtin)
 }
-/// An object with a method called `then` stands for a promise of its own. The compiler refuses those it can see.
+/// An object with a method called `then` stands for a promise of its own. The compiler deals with those it can see.
 fn check(vm: Vm, v: V) {
     if is_ref(v) && vm.kind(v as R) == Kind::Object {
         if let Some(s) = object::lookup(vm, v as R, vm.s().names.then) {
@@ -85,14 +86,14 @@ fn check(vm: Vm, v: V) {
         }
     }
 }
-fn reaction(vm: Vm, derived: R, done: V, failed: V) -> R {
+pub fn reaction(vm: Vm, derived: R, done: V, failed: V) -> R {
     let r = gc::object(vm, shape::REACTION, REACTION_SIZE);
     vm.set_w(r + DERIVED, derived);
     vm.set_d(r + DONE, done);
     vm.set_d(r + FAILED, failed);
     r
 }
-fn enqueue(vm: Vm, what: R, how: u32, value: V) {
+pub fn enqueue(vm: Vm, what: R, how: u32, value: V) {
     let q = &mut vm.s().tasks.jobs;
     q.push_back(Job { what, how, value });
     vm.set_w(at::JOBS, q.len() as u32);
@@ -154,14 +155,21 @@ pub fn resolve(vm: Vm, p: R, v: V) {
         enqueue(vm, p, FOLLOW, v);
     }
 }
+/// Whether something else has decided about this promise before. From now on it has.
+pub fn lock(vm: Vm, p: R) -> bool {
+    let s = vm.w(p + STATE);
+    vm.set_w(p + STATE, s | LOCKED);
+    s & LOCKED == 0
+}
 /// What `new Promise` hands to its function. Only the first call counts.
 pub fn decide(vm: Vm, p: R, state: u32, v: V) {
-    let s = vm.w(p + STATE);
-    if s & LOCKED != 0 {
-        return;
+    if lock(vm, p) {
+        if state == FULFILLED { resolve(vm, p, v) } else { settle(vm, p, state, v) }
     }
-    vm.set_w(p + STATE, s | LOCKED);
-    if state == FULFILLED { resolve(vm, p, v) } else { settle(vm, p, state, v) }
+}
+/// The answer of a promise that is known to have no `then` of its own.
+pub fn finish_with(vm: Vm, p: R, v: V) {
+    if is_promise(vm, v) { resolve(vm, p, v) } else { settle(vm, p, FULFILLED, v) }
 }
 /// Makes an async function's object wait.
 pub fn park(vm: Vm, frame: R, v: V) {
@@ -189,7 +197,7 @@ pub fn outcome(vm: Vm, p: R) -> (bool, Option<V>) {
 }
 pub fn then(vm: Vm, this: V, done: V, failed: V) -> Res<V> {
     if !is_promise(vm, this) {
-        return vm.type_error("Method Promise.prototype.then called on incompatible receiver");
+        return crate::fail::not_receiver(vm, this, crate::text::new(vm, "Promise.prototype.then"));
     }
     let to = new(vm);
     let r = reaction(vm, to, done, failed);
@@ -218,7 +226,7 @@ pub fn microtask(vm: Vm, f: V) -> Res<V> {
 fn run(vm: Vm, j: Job) -> Res<V> {
     let pass = |f: V| if j.how == 0 { crate::call(vm, f, UNDEF, &[]) } else { crate::call(vm, f, UNDEF, &[j.value]) };
     match vm.kind(j.what) {
-        Kind::Generator => {
+        Kind::Generator | Kind::Stream => {
             let code = crate::code(vm, vm.shape(j.what), 0);
             return unwind::run(vm, code, 0, UNDEF, &[abi::reference(j.what), j.value, abi::int(j.how as i32)]);
         }

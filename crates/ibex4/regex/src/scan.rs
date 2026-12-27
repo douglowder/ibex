@@ -74,11 +74,15 @@ impl Scan {
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     unsafe fn sixteen(&self, at: *const u8) -> u64 {
+        unsafe { self.those(core::arch::aarch64::vld1q_u8(at)) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    unsafe fn those(&self, x: core::arch::aarch64::uint8x16_t) -> u64 {
         use core::arch::aarch64::*;
         unsafe {
             let [a, b] = [0, 1].map(|k| vld1q_u8(self.rows[k].as_ptr()));
             let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-            let x = vld1q_u8(at);
             let low = vandq_u8(x, vdupq_n_u8(15));
             let row = vbslq_u8(vcgeq_u8(x, vdupq_n_u8(128)), vqtbl1q_u8(b, low), vqtbl1q_u8(a, low));
             let yes = vtstq_u8(row, vqtbl1q_u8(bits, vshrq_n_u8::<4>(x)));
@@ -151,7 +155,68 @@ impl Scan {
         unsafe { marks(t, whole, |at| self.bits(at), out) }
     }
 }
-/// The same for a single character.
+/// The same for text with two bytes per character. In memory, the rows for those up to 255 come first, then how many
+/// ranges there are above, and these.
+pub struct Wide<'a> {
+    low: &'a Scan,
+    high: &'a [[u32; 2]],
+}
+impl Wide<'_> {
+    pub fn bytes(s: &Set) -> Vec<u8> {
+        let high: Vec<[u32; 2]> = s.high.iter().filter(|r| r.0 <= 0xFFFF).map(|r| [r.0, r.1.min(0xFFFF)]).collect();
+        let mut out = Scan::new(s).bytes();
+        out.extend((high.len() as u32).to_le_bytes());
+        out.extend(high.iter().flatten().flat_map(|w| w.to_le_bytes()));
+        out
+    }
+    pub unsafe fn at(p: *const u8) -> Self {
+        unsafe {
+            let n = (p.add(32) as *const u32).read() as usize;
+            Wide { low: &*(p as *const Scan), high: core::slice::from_raw_parts(p.add(36) as *const [u32; 2], n) }
+        }
+    }
+    fn has(&self, c: u16) -> bool {
+        if c < 256 { self.low.has(c as u8) } else { self.far(c) }
+    }
+    /// Is it one of those above 255?
+    pub fn far(&self, c: u16) -> bool {
+        self.high.iter().any(|r| r[0] <= c as u32 && c as u32 <= r[1])
+    }
+    /// The first place from `i` on, for text that has 15 more characters after it, whatever they are.
+    #[cfg(not(target_arch = "aarch64"))]
+    pub unsafe fn find_in(&self, t: &[u16], i: usize) -> Option<usize> {
+        t.get(i..)?.iter().position(|&c| self.has(c)).map(|n| i + n)
+    }
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn find_in(&self, t: &[u16], mut i: usize) -> Option<usize> {
+        use core::arch::aarch64::*;
+        while i < t.len() {
+            let (low, far) = unsafe {
+                let p = t.as_ptr().add(i);
+                let [a, b] = [0, 8].map(|k| vld1q_u16(p.add(k)));
+                let [x, y] = [a, b].map(|x| vcgtq_u16(x, vdupq_n_u16(255)));
+                let far = vcombine_u8(vmovn_u16(x), vmovn_u16(y));
+                let low = self.low.those(vcombine_u8(vqmovn_u16(a), vqmovn_u16(b)));
+                (low, vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(far)))))
+            };
+            // Four bits for each. Those above 255 count as 255 in the first.
+            let mut m = low & !far | if self.high.is_empty() { 0 } else { far };
+            while m != 0 {
+                let n = m.trailing_zeros() as usize / 4;
+                if i + n >= t.len() {
+                    return None;
+                }
+                if self.has(t[i + n]) {
+                    return Some(i + n);
+                }
+                m &= !(15 << (4 * n));
+            }
+            i += 16;
+        }
+        None
+    }
+}
+/// The same as `Scan::marks` for a single character.
 pub unsafe fn marks_of(c: u8, t: &[u8], out: &mut Vec<u32>) {
     #[cfg(target_arch = "aarch64")]
     let bits = |at: *const u8| unsafe {

@@ -271,6 +271,34 @@ function $cause(e, o) {
   }
 }
 
+// ----- functions -----
+// One for each number of arguments given in advance, for functions that take few and can't tell how many there are.
+
+function $bind0(f, self) {
+  const $bound = (a, b, c, d, e, g) => $$call(f, self, a, b, c, d, e, g);
+  return $bound;
+}
+
+function $bind1(f, self, x) {
+  const $bound = (a, b, c, d, e, g) => $$call(f, self, x, a, b, c, d, e, g);
+  return $bound;
+}
+
+function $bind2(f, self, x, y) {
+  const $bound = (a, b, c, d, e, g) => $$call(f, self, x, y, a, b, c, d, e, g);
+  return $bound;
+}
+
+function $bind3(f, self, x, y, z) {
+  const $bound = (a, b, c, d, e, g) => $$call(f, self, x, y, z, a, b, c, d, e, g);
+  return $bound;
+}
+
+function $bind(f, self, ...first) {
+  const $bound = (...more) => $$apply(f, self, first.concat(more));
+  return $bound;
+}
+
 // ----- promises -----
 // Names that start with `$$` are functions of the runtime that only this file can use.
 
@@ -282,6 +310,52 @@ function $promise(run) {
     $$reject(p, e);
   }
   return p;
+}
+
+// What resolving a promise does with an object that has a method called `then`: that decides instead, but later.
+function $fulfill(p, x) {
+  if (!$$lock(p)) return;
+  const take = (x) => {
+    let then;
+    if ((typeof x === "object" && x !== null || typeof x === "function") && !(x instanceof Promise)) {
+      try { then = x.then; } catch (e) { $$fail(p, e); return; }
+    }
+    if (typeof then !== "function") { $$finish(p, x); return; }
+    let open = true;
+    const first = () => { const was = open; open = false; return was; };
+    Promise.resolve().then(() => {
+      try {
+        $$call(then, x, (v) => { if (first()) take(v); }, (e) => { if (first()) $$fail(p, e); });
+      } catch (e) {
+        if (first()) $$fail(p, e);
+      }
+    });
+  };
+  take(x);
+}
+
+// `Promise.resolve` for something that may be such an object. Waiting does the same first.
+function $adopt(x) {
+  if (x instanceof Promise) return x;
+  const p = $$pending();
+  $$fulfill(p, x);
+  return p;
+}
+
+// The same for what the functions given to `then` and `catch` return.
+function $then(p, f, g) {
+  const q = $$pending();
+  const run = (h, x) => {
+    let y;
+    try { y = h(x); } catch (e) { $$reject(q, e); return; }
+    $$fulfill(q, y);
+  };
+  p.then(typeof f === "function" ? (x) => { run(f, x); } : (x) => { $$fulfill(q, x); }, typeof g === "function" ? (e) => { run(g, e); } : (e) => { $$reject(q, e); });
+  return q;
+}
+
+function $catch(p, g) {
+  return p.then(undefined, g);
 }
 
 function $withResolvers() {
@@ -437,6 +511,97 @@ function $points(x) {
   return Array.from(x).values();
 }
 
+// ----- `for await` over anything but an async generator -----
+// How to ask for the next item, whether to say that the loop stops early, and how. What a loop goes over says so, or else
+// each item of a common iteration is waited for.
+function $async(x) {
+  const f = $$asyncIterator(x);
+  if (f !== undefined && f !== null) {
+    const it = $$call(f, x);
+    if (typeof it !== "object" && typeof it !== "function" || it === null) throw new TypeError("Result of the Symbol.asyncIterator method is not an object");
+    const next = it.next;
+    let end;
+    return { ask: () => $$call(next, it), closes: () => (end = it.return) !== undefined && end !== null, leave: () => $$call(end, it) };
+  }
+  const own = $$iterator(x);
+  const checked = (r) => {
+    if (typeof r !== "object" && typeof r !== "function" || r === null) throw new TypeError(`Iterator result ${r} is not an object`);
+    return r;
+  };
+  let step, stop;
+  const walk = (it) => {
+    step = () => it.next();
+    stop = () => $$stop(it);
+  };
+  if (own === undefined || own === null) walk($$walk(x));
+  else {
+    const got = $$call(own, x);
+    if (typeof got !== "object" && typeof got !== "function" || got === null) throw new TypeError("Result of the Symbol.iterator method is not an object");
+    const it = $$own(got);
+    if (it === undefined) walk($$walk(got));
+    else {
+      const next = it.next;
+      step = () => checked($$call(next, it));
+      stop = () => {
+        const f = it.return;
+        return f === undefined || f === null ? null : checked($$call(f, it));
+      };
+    }
+  }
+  const wait = (r, going) => {
+    const done = !!r.done;
+    let p;
+    try {
+      p = Promise.resolve(r.value);
+    } catch (e) {
+      if (!done && going) stop();
+      throw e;
+    }
+    return p.then((value) => ({ value, done }), (e) => {
+      if (!done && going) try { stop(); } catch {}
+      throw e;
+    });
+  };
+  return {
+    ask: () => {
+      try { return wait(step(), true); } catch (e) { return Promise.reject(e); }
+    },
+    closes: () => true,
+    leave: () => {
+      try {
+        const r = stop();
+        return r === null ? Promise.resolve({ value: undefined, done: true }) : wait(r, false);
+      } catch (e) { return Promise.reject(e); }
+    },
+  };
+}
+
+function $asyncAsk(it) {
+  return $$adopt(it.ask());
+}
+
+function $asyncCloses(it) {
+  return it.closes();
+}
+
+function $asyncLeave(it) {
+  return $$adopt(it.leave());
+}
+
+function $asyncChecked(r) {
+  if (typeof r !== "object" && typeof r !== "function" || r === null) throw new TypeError(`Iterator result ${r} is not an object`);
+  return r;
+}
+
+function $asyncOver(r) {
+  if (typeof r !== "object" && typeof r !== "function" || r === null) throw new TypeError(`Iterator result ${r} is not an object`);
+  return !!r.done;
+}
+
+function $asyncItem(r) {
+  return r.value;
+}
+
 // ----- `Object.entries(o).map(f)` and the like -----
 // The array for each pair is made here, so it isn't made at all if the callback only takes it apart. Reading the values
 // can't change which names there are: this is only used by programs in which objects themselves have no getters.
@@ -489,4 +654,96 @@ function $entriesReduce(o, f, a) {
   const k = Object.keys(o), x = Object.values(o), n = k.length;
   for (let i = 0; i < n; i++) a = f(a, [k[i], x[i]], i);
   return a;
+}
+
+// ----- JSON with a function -----
+// The function is given every value, with the one it's in, and says what to write in its place.
+function $stringify(value, f, space) {
+  if (typeof f !== "function") return JSON.stringify(value, f, space);
+  const gap = typeof space === "number" ? " ".repeat(Math.max(0, Math.min(10, space))) : typeof space === "string" ? space.slice(0, 10) : "";
+  const around = [];
+  const write = (holder, key, x, before) => {
+    if ((typeof x === "object" && x !== null) || typeof x === "function") {
+      const own = x.toJSON;
+      if (typeof own === "function") x = $$call(own, x, key);
+    }
+    x = $$call(f, holder, key, x);
+    if (typeof x === "function") return undefined;
+    if (typeof x !== "object" || x === null || x instanceof String) return JSON.stringify(x);
+    if (around.includes(x)) throw new TypeError("Converting circular structure to JSON");
+    around.push(x);
+    const inside = before + gap, list = Array.isArray(x), parts = [];
+    if (list) {
+      for (let i = 0; i < x.length; i++) parts.push(write(x, `${i}`, x[i], inside) ?? "null");
+    } else {
+      for (const k of Object.keys(x)) {
+        const text = write(x, k, x[k], inside);
+        if (text !== undefined) parts.push(JSON.stringify(k) + (gap === "" ? ":" : ": ") + text);
+      }
+    }
+    around.pop();
+    const open = list ? "[" : "{", close = list ? "]" : "}";
+    if (parts.length === 0) return open + close;
+    return gap === "" ? open + parts.join(",") + close : `${open}\n${inside}${parts.join(`,\n${inside}`)}\n${before}${close}`;
+  };
+  return write({ "": value }, "", value, "");
+}
+
+// The function is given every value, the innermost first, and says what comes in its place. The parsed data itself isn't
+// changed, which only a function that uses `this` could tell. Those are refused.
+function $parse(text, f) {
+  if (typeof f !== "function") return JSON.parse(text);
+  const look = (x) => {
+    if (typeof x !== "object" || x === null) return x;
+    if (Array.isArray(x)) {
+      const out = x.slice();
+      for (let i = 0; i < x.length; i++) {
+        const y = f(`${i}`, look(x[i]));
+        if (y === undefined) delete out[i];
+        else out[i] = y;
+      }
+      return out;
+    }
+    const out = { ...x };
+    for (const k of Object.keys(x)) {
+      const y = f(k, look(x[k]));
+      if (y === undefined) delete out[k];
+      else out[k] = y;
+    }
+    return out;
+  };
+  return f("", look(JSON.parse(text)));
+}
+
+// What reading, writing, looking for and deleting a property of a proxy do. Each name that the program gives has a copy of
+// these, and there's one for names that are only known when it runs. `$$trap` calls the copy of the handler's function
+// that belongs to the same name.
+function $proxyGet(p, name) {
+  const t = $$target(p);
+  const h = $$handler(p);
+  const f = h.get;
+  if (f === undefined || f === null) return t[name];
+  return $$trap(f, h, t, name, p);
+}
+function $proxySet(p, name, x) {
+  const t = $$target(p);
+  const h = $$handler(p);
+  const f = h.set;
+  if (f === undefined || f === null) t[name] = x;
+  else if (!$$trap(f, h, t, name, x, p)) throw new TypeError("'set' on proxy: trap returned falsish for property '" + String(name) + "'");
+}
+function $proxyHas(p, name) {
+  const t = $$target(p);
+  const h = $$handler(p);
+  const f = h.has;
+  if (f === undefined || f === null) return name in t;
+  return !!$$trap(f, h, t, name);
+}
+function $proxyDelete(p, name) {
+  const t = $$target(p);
+  const h = $$handler(p);
+  const f = h.deleteProperty;
+  if (f === undefined || f === null) return delete t[name];
+  if (!$$trap(f, h, t, name)) throw new TypeError("'deleteProperty' on proxy: trap returned falsish for property '" + String(name) + "'");
+  return true;
 }

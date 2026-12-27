@@ -5,7 +5,7 @@ use super::copy::mend;
 use super::fold::{END, asks_end, brought_back};
 use super::sums::range;
 use crate::ir::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::smallvec;
 
 /// Joins what can be joined, so that other passes find each branch in the same block as what it depends on.
@@ -320,7 +320,8 @@ fn waits(f: &Func, c: V, on: &[V], room: &mut u32) -> Option<u32> {
 }
 /// Is this a loop's search for something better, with what it has found so far? Then what it finds rarely replaces that,
 /// so a jump is nearly always foreseen, where a choice would make every turn wait for the one before. Each choice is a
-/// phi with its values on either side; `next` holds the phis that use a value.
+/// phi with its values on either side; `next` holds the phis that use a value. If the loop follows links, every turn waits
+/// for the one before as it is.
 fn search(f: &Func, c: V, choices: &[(V, V, V)], next: &FxHashMap<V, Vec<V>>) -> bool {
     let mut on: Vec<V> = choices.iter().map(|x| x.0).collect();
     let mut i = 0;
@@ -333,7 +334,30 @@ fn search(f: &Func, c: V, choices: &[(V, V, V)], next: &FxHashMap<V, Vec<V>>) ->
         i += 1;
     }
     let same = |side: fn(&(V, V, V)) -> V| choices.iter().all(|x| on.contains(&side(x)));
-    (same(|x| x.1) || same(|x| x.2)) && waits(f, c, &on, &mut 40).is_some_and(|n| n >= 3)
+    (same(|x| x.1) || same(|x| x.2)) && waits(f, c, &on, &mut 40).is_some_and(|n| n >= 3) && !linked(f, c, &on)
+}
+/// Does a condition depend, apart from these values, on where a loop has got to by reading that from memory?
+fn linked(f: &Func, c: V, on: &[V]) -> bool {
+    let (mut seen, mut work, mut at): (FxHashSet<V>, Vec<V>, Vec<V>) = (on.iter().copied().collect(), vec![c], vec![]);
+    while let Some(v) = work.pop().filter(|_| seen.len() < 80) {
+        if seen.insert(v) {
+            if f.op(v) == &Op::Phi { at.push(v) } else { work.extend(f.args(v)) }
+        }
+    }
+    // Is what the variable gets next read from a place that depends on what it was?
+    at.into_iter().any(|p| {
+        let (mut seen, mut work): (FxHashSet<(V, bool)>, Vec<(V, bool)>) = (Default::default(), f.args(p).iter().map(|&x| (x, false)).collect());
+        while let Some((v, read)) = work.pop().filter(|_| seen.len() < 80) {
+            if v == p && read {
+                return true;
+            }
+            if v != p && seen.insert((v, read)) {
+                let read = read || matches!(f.op(v), Op::Ld(..) | Op::LdX(..));
+                work.extend(f.args(v).iter().map(|&x| (x, read)));
+            }
+        }
+        false
+    })
 }
 
 /// Turns branches that only choose between values that are cheap to have both of into choices. A test with a rare way

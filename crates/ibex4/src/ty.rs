@@ -186,6 +186,16 @@ pub fn rem(a: &Num, b: &Num) -> Num {
         nz: a.lo < 0.0 || a.nz,
     }
 }
+/// Powers of known whole numbers are worked out here if doubles hold them exactly.
+pub fn pow(a: &Num, b: &Num) -> Num {
+    match (a.single(), b.single()) {
+        (Some(x), Some(y)) if a.int && b.int && (0.0..=64.0).contains(&y) => {
+            let n = (0..y as u32).fold(1.0, |n, _| n * x);
+            if n.abs() <= EXACT { Num::constant(n) } else { Num::ANY }
+        }
+        _ => Num::ANY,
+    }
+}
 /// The range after `ToInt32`.
 pub fn to_i32(a: &Num) -> Num {
     if a.lo > a.hi {
@@ -252,10 +262,53 @@ pub fn shift(op: char, a: &Num, b: &Num) -> Num {
     }
 }
 
+/// Joins of large sets, by the addresses of both. Holding on to them keeps the addresses theirs.
+#[derive(Default)]
+struct Memo {
+    joins: rustc_hash::FxHashMap<(usize, usize), (Arc<[u32]>, Arc<[u32]>, Arc<[u32]>)>,
+    sets: rustc_hash::FxHashSet<Arc<[u32]>>,
+}
+thread_local!(static MEMO: std::cell::RefCell<Memo> = Default::default());
+impl Memo {
+    fn one(&mut self, a: &Arc<[u32]>) -> Arc<[u32]> {
+        if let Some(x) = self.sets.get(a) {
+            return x.clone();
+        }
+        self.sets.insert(a.clone());
+        a.clone()
+    }
+    fn join(&mut self, a: &Arc<[u32]>, b: &Arc<[u32]>) -> Set {
+        let k = (a.as_ptr() as usize, b.as_ptr() as usize);
+        if let Some(x) = self.joins.get(&k) {
+            return Set::Of(x.2.clone());
+        }
+        let mut v: Vec<u32> = Vec::with_capacity(a.len() + b.len());
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            let (x, y) = (a[i], b[j]);
+            v.push(x.min(y));
+            i += (x <= y) as usize;
+            j += (y <= x) as usize;
+        }
+        v.extend_from_slice(&a[i..]);
+        v.extend_from_slice(&b[j..]);
+        let out = if v.len() == a.len() { a.clone() } else if v.len() == b.len() { b.clone() } else { self.one(&v.into()) };
+        if self.joins.len() > 4_000_000 {
+            self.joins.clear();
+        }
+        self.joins.insert(k, (a.clone(), b.clone(), out.clone()));
+        Set::Of(out)
+    }
+}
+
 /// A small set of strings or abstract objects, or anything at all.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Set {
     Any,
+    /// Of strings: any that is a number written out, such as the name of a position in a list.
+    Numbers,
+    /// Of strings: any but these, in order. None of them is a number written out.
+    But(Arc<[u32]>),
     Of(Arc<[u32]>),
 }
 impl Set {
@@ -268,26 +321,62 @@ impl Set {
     }
     pub fn list(&self) -> &[u32] {
         match self {
-            Set::Any => &[],
+            Set::Any | Set::Numbers | Set::But(_) => &[],
             Set::Of(s) => s,
         }
     }
+    /// All strings but these.
+    pub fn but(mut names: Vec<u32>) -> Set {
+        names.sort();
+        names.dedup();
+        if names.is_empty() { Set::Any } else { Set::But(names.into()) }
+    }
+    /// Those that a large set leaves out.
+    pub fn out(&self) -> &[u32] {
+        if let Set::But(s) = self { s } else { &[] }
+    }
+    /// The same without some that aren't numbers, if it's a large one.
+    pub fn without(&self, names: &[u32]) -> Set {
+        match self {
+            Set::Any | Set::But(_) => Set::but([self.out(), names].concat()),
+            _ => self.clone(),
+        }
+    }
+    /// Can this be more than a few known ones?
     pub fn any(&self) -> bool {
-        matches!(self, Set::Any)
+        !matches!(self, Set::Of(_))
     }
     pub fn has(&self, n: u32) -> bool {
         match self {
-            Set::Any => true,
+            Set::Any | Set::Numbers => true,
+            Set::But(s) => s.binary_search(&n).is_err(),
             Set::Of(s) => s.binary_search(&n).is_ok(),
         }
     }
     pub fn join(&self, o: &Set, cap: usize) -> Set {
-        let (Set::Of(a), Set::Of(b)) = (self, o) else { return Set::Any };
-        if Arc::ptr_eq(a, b) || b.iter().all(|x| a.binary_search(x).is_ok()) {
+        let (Set::Of(a), Set::Of(b)) = (self, o) else {
+            let numbers = |s: &Set| matches!(s, Set::Numbers) || !s.any() && s.list().is_empty();
+            if numbers(self) && numbers(o) {
+                return Set::Numbers;
+            }
+            let (a, b) = match (self, o) {
+                (Set::But(_), _) => (self, o),
+                (_, Set::But(_)) => (o, self),
+                _ => return Set::Any,
+            };
+            // What neither can be.
+            let same = b == &Set::Numbers || !a.out().iter().any(|&n| b.has(n));
+            return if same { a.clone() } else { Set::but(a.out().iter().copied().filter(|&n| !b.has(n)).collect()) };
+        };
+        if Arc::ptr_eq(a, b) || b.is_empty() || a.len() + b.len() < 24 && b.iter().all(|x| a.binary_search(x).is_ok()) {
             return self.clone();
         }
         if a.is_empty() {
             return o.clone();
+        }
+        // Large sets meet again and again: whoever asks for the same two gets the same answer, in the same memory.
+        if a.len() + b.len() >= 24 && cap == usize::MAX {
+            return MEMO.with_borrow_mut(|m| m.join(a, b));
         }
         // Both are in order.
         let mut v: Vec<u32> = Vec::with_capacity(a.len() + b.len());
@@ -305,8 +394,8 @@ impl Set {
     }
     pub fn filter(&self, f: impl Fn(u32) -> bool) -> Set {
         match self {
-            Set::Any => Set::Any,
             Set::Of(s) => Set::Of(s.iter().copied().filter(|&x| f(x)).collect()),
+            all => all.clone(),
         }
     }
 }
@@ -316,15 +405,17 @@ pub struct Ty {
     pub k: u16,
     pub num: Num,
     pub strs: Set,
+    /// Which symbols, by the names that they are.
+    pub syms: Set,
     pub objs: Set,
 }
 
 /// Constant strings tracked per value before it becomes "any string".
-const MAX_STRS: usize = 64;
+pub const MAX_STRS: usize = 64;
 
 impl Ty {
     pub fn none() -> Ty {
-        Ty { k: 0, num: Num::NONE, strs: Set::none(), objs: Set::none() }
+        Ty { k: 0, num: Num::NONE, strs: Set::none(), syms: Set::none(), objs: Set::none() }
     }
     pub fn kinds(k: u16) -> Ty {
         let mut t = Ty { k, ..Ty::none() };
@@ -333,6 +424,9 @@ impl Ty {
         }
         if k & STR != 0 {
             t.strs = Set::Any;
+        }
+        if k & SYM != 0 {
+            t.syms = Set::Any;
         }
         if k & OBJ != 0 {
             t.objs = Set::Any;
@@ -359,6 +453,13 @@ impl Ty {
     pub fn string() -> Ty {
         Ty::kinds(STR)
     }
+    /// Texts that are numbers written out.
+    pub fn numeral() -> Ty {
+        Ty { k: STR, strs: Set::Numbers, ..Ty::none() }
+    }
+    pub fn sym(atom: u32) -> Ty {
+        Ty { k: SYM, syms: Set::one(atom), ..Ty::none() }
+    }
     pub fn obj(o: u32) -> Ty {
         Ty { k: OBJ, objs: Set::one(o), ..Ty::none() }
     }
@@ -376,7 +477,11 @@ impl Ty {
     }
     /// Is this, as the name of a property, a number or one of a few names?
     pub fn few_names(&self) -> bool {
-        self.only(NUM | STR | BOOL | NULLISH) && !self.strs.any()
+        self.only(NUM | STR | SYM | BOOL | NULLISH) && !self.strs.any() && !self.syms.any()
+    }
+    /// Is this, as the name of a property, always a number, whether written out or not?
+    pub fn numeric(&self) -> bool {
+        self.only(NUM | STR) && (!self.may(STR) || self.strs == Set::Numbers)
     }
     pub fn join(&self, o: &Ty) -> Ty {
         if self.k == 0 {
@@ -389,6 +494,7 @@ impl Ty {
             k: self.k | o.k,
             num: self.num.join(&o.num),
             strs: self.strs.join(&o.strs, MAX_STRS),
+            syms: self.syms.join(&o.syms, MAX_STRS),
             objs: self.objs.join(&o.objs, usize::MAX),
         }
     }
@@ -401,6 +507,9 @@ impl Ty {
         }
         if t.k & STR == 0 {
             t.strs = Set::none();
+        }
+        if t.k & SYM == 0 {
+            t.syms = Set::none();
         }
         if t.k & OBJ == 0 {
             t.objs = Set::none();

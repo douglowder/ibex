@@ -52,6 +52,8 @@ pub struct Facts<'a> {
     accessors: bool,
     /// Can stepping an iterator?
     generators: bool,
+    /// Built-ins that call functions of the program.
+    calls_back: FxHashSet<Bi>,
 }
 impl Facts<'_> {
     pub fn new<'a>(a: &Infer, im: &'a Image, fns: &[Option<Func>]) -> Facts<'a> {
@@ -63,6 +65,7 @@ impl Facts<'_> {
             coercions: a.p.coercions,
             accessors: a.has_accessors(),
             generators: a.p.fns.iter().any(|f| f.halves.is_some()),
+            calls_back: a.calls_back.clone(),
         }
     }
     /// Works out what a finished group of functions can change.
@@ -129,8 +132,19 @@ impl Facts<'_> {
         match r {
             Rt::to_number | Rt::to_str | Rt::plus_str | Rt::add | Rt::compare | Rt::loose_eq => e.all = self.coercions,
             Rt::get_prop | Rt::get_elem | Rt::get_any => e.all = self.accessors || self.coercions,
+            Rt::get_here | Rt::elem_here | Rt::any_here => {
+                e.all = self.accessors || self.coercions;
+                // What the place remembers.
+                e.some.insert(Alias::Meta);
+            }
             Rt::get_private => e.all = self.accessors,
-            Rt::has | Rt::keys | Rt::list | Rt::count | Rt::instance_of | Rt::arr_join => e.all = self.coercions,
+            Rt::has | Rt::count | Rt::instance_of | Rt::arr_join => e.all = self.coercions,
+            Rt::keys => {
+                e.all = self.coercions;
+                e.some.insert(Alias::Vm);
+            }
+            // Only the values ask getters, not the names.
+            Rt::list => e.all = self.accessors && f.int(a[1]) != Some(0),
             // `lastIndex` can be an object.
             Rt::regex_test | Rt::regex_spots | Rt::regex_put => {
                 e.all = self.coercions;
@@ -140,15 +154,20 @@ impl Facts<'_> {
                 e.all = self.generators;
                 e.some.insert(Alias::Iter);
             }
-            Rt::arr_grow | Rt::arr_shift | Rt::arr_splice | Rt::arr_add | Rt::arr_append | Rt::arr_reverse | Rt::arr_trim | Rt::arr_sort | Rt::typed_set | Rt::typed_move => e.arrays = true,
+            Rt::arr_grow | Rt::arr_shift | Rt::arr_splice | Rt::arr_add | Rt::arr_append | Rt::arr_reverse | Rt::arr_trim | Rt::arr_sort | Rt::typed_move => e.arrays = true,
+            Rt::typed_set => (e.arrays, e.all) = (true, self.coercions || self.accessors),
             Rt::arr_push_all => {
                 (e.arrays, e.all) = (true, self.generators);
                 e.some.insert(Alias::Iter);
             }
             Rt::map_add | Rt::dict_put => e.some.extend([Alias::Keys, Alias::Entry]),
-            Rt::park | Rt::settle | Rt::resolve => e.some.extend([Alias::Promise, Alias::Jobs]),
+            Rt::park | Rt::settle | Rt::resolve | Rt::wake | Rt::stream_take => e.some.extend([Alias::Promise, Alias::Jobs]),
             Rt::now | Rt::interrupt => {}
-            Rt::builtin => e.all = !f.int(a[0]).is_some_and(|b| self.quiet(Bi(b as u16))),
+            Rt::builtin => {
+                e.all = !f.int(a[0]).is_some_and(|b| self.quiet(Bi(b as u16)));
+                // Methods of texts also take regular expressions.
+                e.some.insert(Alias::Last);
+            }
             r => e.all = r.has('w') && !r.has('x'),
         }
         e
@@ -156,7 +175,38 @@ impl Facts<'_> {
     /// Is this a built-in that only computes something new from its arguments?
     fn quiet(&self, b: Bi) -> bool {
         let n = b.name();
-        !self.coercions && (["String", "Number", "Math.", "Date.", "performance."].iter().any(|p| n.starts_with(p)) || matches!(n, "isNaN" | "isFinite" | "parseInt" | "parseFloat"))
+        // Compiled code never looks into weak tables itself.
+        if n.starts_with("WeakMap#") || n.starts_with("WeakSet#") {
+            return true;
+        }
+        !self.coercions && !self.calls_back.contains(&b) && (["String", "Number", "Math.", "Date.", "performance."].iter().any(|p| n.starts_with(p)) || matches!(n, "isNaN" | "isFinite" | "parseInt" | "parseFloat"))
+    }
+}
+
+/// In a program that checks itself: tells the runtime which calls run none of the program, as far as is known here. It
+/// stops if one does.
+pub fn mark(a: &Infer, im: &Image, fns: &mut [Option<Func>]) {
+    let mut facts = Facts::new(a, im, fns);
+    // Methods of the language's own classes run then, but nobody notices.
+    facts.coercions |= a.p.conversions;
+    for f in fns.iter_mut().flatten() {
+        for b in f.rpo() {
+            for v in std::mem::take(&mut f.bm(b).insts) {
+                let quiet = if let Op::CallRt(r) = f.op(v) { Some(*r).filter(|r| r.has('g') && !facts.of(f, v).all) } else { None };
+                let note = |f: &mut Func, n: i64| {
+                    let pos = f.insts[v as usize].pos;
+                    let (vm, n) = (f.push(b, Op::VmPtr(0), &[], Rep::Ptr, pos), f.push(b, Op::I(n), &[], Rep::I32, pos));
+                    f.push(b, Op::St(Mt::W, ibex4_abi::vm::QUIET as i32, Alias::Vm), &[vm, n], Rep::None, pos);
+                };
+                if let Some(r) = quiet {
+                    note(f, r as i64 + 1);
+                }
+                f.bm(b).insts.push(v);
+                if quiet.is_some() {
+                    note(f, 0);
+                }
+            }
+        }
     }
 }
 

@@ -118,8 +118,10 @@ impl Values<'_> {
             }
             (sure || !self.f.wild(v)).then(|| self.settle(i.op.clone(), then, i.rep, None))
         })();
-        let new = std::mem::take(&mut self.out);
-        self.f.bm(start.0).insts.extend(new);
+        let (new, phis) = (std::mem::take(&mut self.out), std::mem::take(&mut self.phis));
+        let list = &mut self.f.bm(start.0).insts;
+        list.splice(0..0, phis);
+        list.extend(new);
         let mut a: Args = smallvec![last; 2];
         a[start.1] = first?;
         let r = self.fresh(Op::Phi, a, i.rep);

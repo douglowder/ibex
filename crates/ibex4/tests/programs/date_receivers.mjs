@@ -1,0 +1,20 @@
+// Receivers, zone names before 1970, offsets with seconds, odd milliseconds.
+const t = (f) => { try { console.log(f()) } catch (e) { console.log(e.name + ': ' + e.message) } };
+const P = Date.prototype;
+const all = { getTime: P.getTime, valueOf: P.valueOf, getDay: P.getDay, getUTCHours: P.getUTCHours, getYear: P.getYear, getTimezoneOffset: P.getTimezoneOffset, setDate: P.setDate, setTime: P.setTime, setUTCFullYear: P.setUTCFullYear, setYear: P.setYear, toString: P.toString, toDateString: P.toDateString, toISOString: P.toISOString, toUTCString: P.toUTCString, toJSON: P.toJSON };
+for (const n of Object.keys(all)) for (const x of [{ x: 1 }, undefined, null, 5, 'x', [1], P]) t(() => n + ' ' + all[n].call(x, 1));
+t(() => P.setHours.call({}, { valueOf() { console.log('converted'); return 1 } })); t(() => new Date(NaN).setHours({ valueOf() { console.log('converted'); return 1 } }, { valueOf() { console.log('second'); return 1 } }));
+t(() => { const d = new Date(0); d.setHours({ valueOf() { d.setTime(1e9); return 1 } }); return d.getTime() });
+for (const x of [-1e12, -1e12 + 86400e3 * 180, Date.UTC(1938, 6, 1), Date.UTC(1943, 6, 1), Date.UTC(1950, 6, 1), Date.UTC(1950, 11, 1), Date.UTC(1974, 0, 20), Date.UTC(1969, 6, 1), Date.UTC(2040, 6, 1), Date.UTC(3000, 6, 1), Date.UTC(1883, 10, 18, 19, 59), Date.UTC(1883, 10, 18, 20, 1), -5e13, 8e15, -8e15]) t(() => { const d = new Date(x); return [d.toString(), d.getTimezoneOffset(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds()].join(' | ') });
+for (const s of ['.1', '.12', '.123', '.1239', '.0001', '.00012345678901', '.9999999999', '.000000000001', '.123456789', '.1234567890']) t(() => s + ' ' + new Date('2020-01-01T00:00:00' + s + 'Z').getTime() + ' ' + new Date('Jan 1 2020 00:00:00' + s + ' GMT').getTime());
+t(() => new Date(2020, 0, 1, 0, 0, 0, 0.9).getTime()); t(() => new Date(1883, 10, 18, 12, 1, 30).getTime()); t(() => new Date(1883, 10, 18, 12, 0, 0).getTime()); t(() => new Date(1883, 10, 18, 11, 59, 59).getTime());
+t(() => { const d = new Date(NaN); d.setFullYear(2020); return d.getTime() }); t(() => { const d = new Date(NaN); d.setFullYear(2020, 3); return d.getTime() }); t(() => { const d = new Date(NaN); d.setUTCFullYear(2020, 3, 4); return d.getTime() }); t(() => { const d = new Date(NaN); d.setYear(20); return d.getTime() });
+t(() => Date.UTC.call(undefined, 2020)); t(() => Date.now.call(1) > 0); t(() => Date.parse()); t(() => Date.parse('2020')); t(() => Date.parse({ toString() { return '2021' } })); t(() => Date.parse(2022));
+t(() => new Date(2020, 0, 1, ...[1, 2]).getTime()); t(() => new (class extends Date { constructor(...a) { super(...a); this.y = 1 } })(2020, 1, 2).getTime()); t(() => new Date(...[]).getTime() > 1e12); t(() => new Date(...[1, 2]).getTime());
+t(() => { class D extends Date { constructor() { super(5) } getTime() { return super.getTime() + 1 } } const d = new D(); return [d.getTime(), +d, d.valueOf(), d.toISOString(), JSON.stringify(d)] });
+t(() => { const { getTime } = P; return getTime() }); t(() => { const { toISOString } = P; return toISOString() });
+t(() => globalThis.Date(5).length > 30); let n = 0; t(() => typeof Date(n++, n++) + n); t(() => typeof Date + typeof globalThis.Date + (globalThis.Date === Date)); t(() => { const D = Date; return new D(4).getTime() + D.UTC(1970, 0) });
+{ const Date = class { getTime() { return 'mine' } }; console.log(new Date().getTime()) }
+t(() => new Date('2020\0garbage').getTime()); t(() => new Date('Jan 1 2020\u202f10:00\u00a0PM').getTime()); t(() => new Date('1 Jan 2020 é').getTime()); t(() => new Date('é 1 Jan 2020').getTime()); t(() => new Date('é1 Jan 2020').getTime());
+const list = [new Date(3e12), new Date(1e12), new Date(2e12)]; console.log(list.sort((a, b) => a - b), Math.min(...list), list.map((d) => d.getUTCFullYear()), [...list].reverse()[0] > list[0], list.indexOf(list[1]));
+const text = `${new Date(NaN)}` + new Date(NaN) + [new Date(NaN)]; console.log(text, text.length, new Date(NaN) + 1, 1 + new Date(NaN), new Date(5) == 5, new Date(5) != '5', new Date(1) < 2, new Date(1) >= '1');

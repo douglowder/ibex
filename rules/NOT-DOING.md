@@ -18,6 +18,9 @@ standalone host has the explicit scope trade below.
   object emitter is open. It unblocks Clang-free AOT builds, one compiler for the JIT and
   AOT, and static whole-program AOT. By owner decision, no doing-list item was retired.
   Keep `.ibx.ts` C11 leaves. Delete the JS C11 transpiler when SSA becomes the default.
+- **A second JavaScript runtime beside Ibex3.** Ibex4 (LLP 0038) was an exception from 2026-12-21, by a
+  scope trade that took the optimizer redesign inside Ibex3 (LLP 0037.000.000) off the doing-list. By
+  owner decision it stopped on 2026-12-26.
 - **Exact2 or legacy Ibex compatibility.** Clean break for Exact3 (`expo/exact3`) only; no
   Hermes/JSI shims or legacy Ibex runtime APIs.
 - **Node runtime authority in embedded Exact3, a Bun runtime, package management,

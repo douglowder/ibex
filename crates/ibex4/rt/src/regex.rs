@@ -62,12 +62,13 @@ fn program(vm: Vm, source: R, flags: R) -> Res<u64> {
         }
     }
     let source: Vec<u16> = s.iter().collect();
-    let re = match Regex::new(&source, f) {
+    let all = unsafe { core::slice::from_raw_parts(vm.s().p.patterns, vm.s().p.npatterns as usize) };
+    let told = all.iter().find(|x| x[1] == f.bits() && text::text(vm, x[0]).same(s));
+    let long: Option<Vec<u16>> = told.filter(|x| x[4] != 0).map(|x| text::text(vm, x[4]).iter().collect());
+    let re = match Regex::new(long.as_ref().unwrap_or(&source), f) {
         Ok(mut re) => {
-            let p = vm.s().p;
-            let all = unsafe { core::slice::from_raw_parts(p.patterns, p.npatterns as usize) };
-            if let Some(x) = all.iter().find(|x| x[1] == f.bits() && text::text(vm, x[0]).same(s)) {
-                re.native = p.code as usize + x[2] as usize;
+            if let Some(x) = told {
+                re.native = [x[2], x[3]].map(|at| if at == abi::NO_CODE { 0 } else { vm.s().p.code as usize + at as usize });
             }
             re
         }
@@ -133,7 +134,7 @@ pub fn of(vm: Vm, v: V) -> Option<R> {
 fn this(vm: Vm, v: V) -> Res<R> {
     match of(vm, v) {
         Some(r) => Ok(r),
-        None => vm.type_error("a RegExp method was called on something else"),
+        None => crate::fail::not_receiver(vm, v, text::new(vm, "RegExp.prototype.exec")),
     }
 }
 
@@ -230,16 +231,19 @@ pub fn written(vm: Vm, r: R) -> Out {
 // ----- matching -----
 /// Looks for a match in a flat string, or only at the position if `here`.
 fn find(vm: Vm, re: &Regex, s: R, at: usize, here: bool) -> bool {
-    let m = &mut vm.s().regexes.found;
-    match text::view(vm, s) {
-        // The machine code looks where the flags say.
-        Text::One(t) if re.native != 0 && (here == re.flags.sticky || t.len() == 0) && (here || re.runs().is_none()) => {
-            let yes = at <= t.len() && crate::unwind::matches(vm, re.native, s, at as u32);
-            if yes {
-                m.take(unsafe { core::slice::from_raw_parts(vm.at(abi::vm::ARGS) as *const [u32; 2], re.groups) });
-            }
-            yes
+    let (m, t) = (&mut vm.s().regexes.found, text::view(vm, s));
+    // The machine code looks where the flags say.
+    let code = if here == re.flags.sticky || t.len() == 0 { re.native } else { [0; 2] };
+    let run = |m: &mut ibex4_regex::Matcher, code: usize| {
+        let yes = at <= t.len() && crate::unwind::matches(vm, code, s, at as u32);
+        if yes {
+            m.take(unsafe { core::slice::from_raw_parts(vm.at(abi::vm::ARGS) as *const [u32; 2], re.groups) });
         }
+        yes
+    };
+    match t {
+        Text::One(_) if code[0] != 0 && (here || re.runs().is_none()) => run(m, code[0]),
+        Text::Two(_) if code[1] != 0 => run(m, code[1]),
         // Strings end inside the cage, where everything can be read.
         Text::One(t) => unsafe { re.narrow_in(m, t, at, here) },
         Text::Two(t) => re.wide(m, t, at, here),
@@ -249,6 +253,15 @@ fn find(vm: Vm, re: &Regex, s: R, at: usize, here: bool) -> bool {
 pub fn scan(vm: Vm, rows: R, s: R, at: usize) -> Option<usize> {
     let Text::One(t) = text::view(vm, s) else { return None };
     unsafe { (*(vm.at(rows) as *const ibex4_regex::Scan)).find_in(t, at) }
+}
+/// The same for text with two bytes per character.
+pub fn scan2(vm: Vm, rows: R, s: R, at: usize) -> Option<usize> {
+    let Text::Two(t) = text::view(vm, s) else { return None };
+    unsafe { ibex4_regex::Wide::at(vm.at(rows)).find_in(t, at) }
+}
+/// Is it a character above 255 in such a set?
+pub fn far(vm: Vm, rows: R, c: u16) -> bool {
+    unsafe { ibex4_regex::Wide::at(vm.at(rows)) }.far(c)
 }
 fn found(vm: Vm, i: usize) -> Option<(usize, usize)> {
     vm.s().regexes.found.group(i)
@@ -360,7 +373,7 @@ fn result(vm: Vm, re: &Regex, s: R, made: u32) -> R {
     let g = groups(vm, re, |i| array::raw(vm, a, i as u32));
     let base = vm.s().temps.len();
     vm.s().temps.extend([(found(vm, 0).unwrap().0 as f64).to_bits(), abi::reference(s), g]);
-    let x = object::build(vm, &[n.index, n.input, n.groups], base);
+    let x = object::build(vm, &[n.index, n.input, n.groups], base, false);
     vm.s().temps.truncate(base);
     vm.set_extra(a, x);
     if re.flags.indices {
@@ -560,7 +573,7 @@ pub fn replace(vm: Vm, s: R, by: V, with: V, all: bool) -> Res<V> {
     }
     vm.s().regexes.spots = spots;
     if from == 0 && at == 0 {
-        vm.s().scratch = o.one;
+        vm.s().scratch.0 = o.one;
         return Ok(abi::reference(s));
     }
     o.text(t.part(from, t.len()));

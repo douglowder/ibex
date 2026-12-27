@@ -13,9 +13,9 @@
 use super::copy::{copy, mend};
 use super::fold::{self, R};
 use super::loops::before;
+use super::wholes::convert;
 use crate::ir::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::smallvec;
 
 /// Doubles hold every whole number up to here.
 const EXACT: i64 = 1 << 53;
@@ -39,7 +39,7 @@ pub fn run(f: &mut Func) -> bool {
             let least = web.starts.iter().map(|s| s.1).try_fold(web.set, |a, n| Some(a.max(n?)));
             let most = |turns: u64| Some(least? as u128 + web.grows as u128 * turns as u128);
             if (if web.grows == 0 { most(0) } else { count.most.and_then(most) }).is_some_and(|n| n <= web.cap as u128) {
-                convert(f, &web.all, &Default::default());
+                convert(f, &web.all, &Default::default(), &Default::default());
                 any = true;
                 continue 'again;
             }
@@ -365,109 +365,6 @@ fn split(f: &mut Func, l: &Loops, i: usize, web: &Web, count: &Count, turns: u64
     }
     mend(f, made.repairs(f), |b| made.has(b));
     blocks.iter().for_each(|b| f.bm(made.blocks[b]).cold = true);
-    convert(f, &web.all, &ints);
+    convert(f, &web.all, &ints, &Default::default());
     Some(slow)
-}
-
-/// The block at whose end to make something that a phi needs from one of its edges.
-fn edge(f: &mut Func, b: B, k: usize) -> B {
-    let p = f.b(b).preds[k];
-    let s = f.b(p).term.succs();
-    // Nothing runs on the way to a handler, but what's made for one can be made before the `try`.
-    if s.len() == 1 || matches!(f.b(p).term, Term::Try(..)) {
-        return p;
-    }
-    let nth = f.b(b).preds[..k].iter().filter(|&&q| q == p).count();
-    let at = s.iter().enumerate().filter(|x| *x.1 == b).nth(nth).unwrap().0;
-    f.split_edge(p, at)
-}
-/// Makes these values integers. `ints` has the ones that totals start with and that had to be tested.
-fn convert(f: &mut Func, web: &FxHashSet<V>, ints: &FxHashMap<V, V>) {
-    let mut new: FxHashMap<V, V> = Default::default();
-    for &v in web {
-        let (op, a, pos) = (f.op(v).clone(), f.insts[v as usize].a.clone(), f.insts[v as usize].pos);
-        let op = match op {
-            Op::FA(Fpu::Add) => Op::A(Alu::Add),
-            Op::FA(_) => Op::A(Alu::Sub),
-            op => op,
-        };
-        let n = f.inst(op, a, Rep::I64, pos);
-        let r = f.range.get(&v).copied().unwrap_or((-EXACT, EXACT));
-        f.range.insert(n, r);
-        new.insert(v, n);
-    }
-    // A number that isn't one of the totals, as an integer.
-    let int = |f: &mut Func, x: V, out: &mut Vec<V>| -> V {
-        if let Some(&n) = ints.get(&x) {
-            return n;
-        }
-        let n = match (f.op(x).clone(), f.args(x).first().copied()) {
-            (Op::Num(n), _) => f.inst(Op::I(n.get() as i64), smallvec![], Rep::I64, 0),
-            (Op::Conv(Conv::I2F), Some(y)) => f.inst(Op::Conv(Conv::Sext), smallvec![y], Rep::I64, 0),
-            (Op::Conv(Conv::L2F), Some(y)) => return y,
-            _ => {
-                let n = f.inst(Op::Conv(Conv::F2L), smallvec![x], Rep::I64, 0);
-                let r = f.range[&x];
-                f.range.insert(n, r);
-                n
-            }
-        };
-        out.push(n);
-        n
-    };
-    let blocks = f.rpo();
-    // What a phi needs from an edge is made at the end of that edge.
-    for &b in &blocks {
-        for v in f.b(b).insts.clone() {
-            if f.op(v) != &Op::Phi {
-                break;
-            }
-            let mine = new.get(&v).copied();
-            for k in 0..f.args(v).len() {
-                let x = f.args(v)[k];
-                let y = match (mine, new.get(&x)) {
-                    (Some(_), Some(&n)) => n,
-                    (Some(_), None) => {
-                        let (p, mut made) = (edge(f, b, k), vec![]);
-                        let n = int(f, x, &mut made);
-                        f.bm(p).insts.extend(made);
-                        n
-                    }
-                    (None, Some(&n)) => {
-                        let p = edge(f, b, k);
-                        f.push(p, Op::Conv(Conv::L2F), &[n], Rep::F64, 0)
-                    }
-                    (None, None) => continue,
-                };
-                f.insts[mine.unwrap_or(v) as usize].a[k] = y;
-            }
-        }
-    }
-    for b in blocks {
-        let mut out: Vec<V> = vec![];
-        // A use that needs a double gets one right there. Later passes merge those they can.
-        let back = |f: &mut Func, n: V, out: &mut Vec<V>| {
-            out.push(f.inst(Op::Conv(Conv::L2F), smallvec![n], Rep::F64, 0));
-            out[out.len() - 1]
-        };
-        for v in f.b(b).insts.clone() {
-            let mine = new.get(&v).copied();
-            let phi = f.op(v) == &Op::Phi;
-            for k in (0..f.args(v).len()).filter(|_| !phi) {
-                let x = f.args(v)[k];
-                let y = match (mine, new.get(&x)) {
-                    (Some(_), _) if f.op(v) == &Op::Sel && k == 0 => continue,
-                    (Some(_), Some(&n)) => n,
-                    (Some(_), None) => int(f, x, &mut out),
-                    (None, Some(&n)) => back(f, n, &mut out),
-                    (None, None) => continue,
-                };
-                f.insts[mine.unwrap_or(v) as usize].a[k] = y;
-            }
-            out.push(mine.unwrap_or(v));
-        }
-        let made: Vec<(V, V)> = f.b(b).term.uses().iter().filter_map(|&x| Some((x, back(f, *new.get(&x)?, &mut out)))).collect();
-        f.bm(b).term.map_uses(|x| made.iter().find(|p| p.0 == x).map_or(x, |p| p.1));
-        f.bm(b).insts = out;
-    }
 }

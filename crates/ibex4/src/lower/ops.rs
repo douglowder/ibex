@@ -114,7 +114,7 @@ impl<'a> Low<'a> {
     }
     /// The text of an operand of `+`. Unlike in a template, an object's value counts first.
     fn plus_str(&mut self, v: V) -> V {
-        if !self.ty(v).may(OBJ) || !self.a.p.coercions {
+        if !self.ty(v).may(OBJ) || !(self.a.p.coercions || self.a.p.conversions) {
             return self.to_str(v);
         }
         if self.ty(v).may(STR) {
@@ -193,6 +193,10 @@ impl<'a> Low<'a> {
             return self.k((mask != 0) as i64, Rep::Bool);
         }
         let x = self.raw(v);
+        self.is_kind_of(x, t, mask)
+    }
+    /// The same for a value that isn't the source's, of this type. It can be some of these kinds, but not only those.
+    pub(super) fn is_kind_of(&mut self, x: V, t: &Ty, mask: u16) -> V {
         let r = self.out.rep(x);
         if r.untyped() {
             if mask == NUM || t.k & !mask == NUM {
@@ -345,7 +349,7 @@ impl<'a> Low<'a> {
             UnOp::ToKey => {
                 let (is, y, r) = (self.is_kind(a, OBJ), self.raw(a), rep_of(t));
                 let text = |s: &mut Self| {
-                    let y = s.rt(Rt::to_str, &[y]);
+                    let y = s.rt(Rt::to_key, &[y]);
                     s.conv(y, r)
                 };
                 self.either(is, r, text, |s| s.conv(y, r))
@@ -466,33 +470,55 @@ impl<'a> Low<'a> {
     fn modulo(&mut self, t: &Ty, a: V, b: V) -> V {
         let r = rep_of(t);
         let (x, y) = (self.ty(a), self.ty(b));
+        // See LLP 0038.015 §3 — missing reads yield NaN. The other path knows the index is an integer.
+        if self.intrem && r == Rep::F64 && x.k == (NUM | UNDEF) && x.num.fits_i32() && y.only(NUM) && y.num.fits_i32() && y.num.lo > 0.0 {
+            let v = self.raw(a);
+            if self.out.rep(v) == Rep::AnyI {
+                let present = self.e(Op::Tag(Tag::Int), &[v], Rep::Bool);
+                return self.either(present, r, |s| s.integer_remainder(a, b, r), |s| s.f(f64::NAN));
+            }
+        }
         let safe = y.only(NUM) && y.num.exact_int() && !y.num.has(0.0) && !y.num.nz && x.only(NUM) && x.num.exact_int() && !x.num.nz;
         if safe && matches!(r, Rep::I32 | Rep::I64 | Rep::F64) {
-            let w = if x.num.fits_i32() && y.num.fits_i32() { Rep::I32 } else { Rep::I64 };
-            let (p, q) = (self.get(a, w), self.get(b, w));
-            let z = match self.out.int(q) {
-                Some(n) if n > 0 && n & (n - 1) == 0 && x.num.lo >= 0.0 => self.aluk(Alu::And, p, n - 1),
-                Some(n) => self.aluk(Alu::Rem, p, n),
-                _ => self.alu(Alu::Rem, p, q),
-            };
-            if r != Rep::F64 {
-                return self.conv(z, r);
-            }
-            // The remainder of something negative is never zero, only minus zero.
-            let (f, none, neg, minus) = (self.conv(z, r), self.cmpk(Cc::Eq, z, 0), self.cmpk(Cc::Lt, p, 0), self.f(-0.0));
-            let c = self.e(Op::A(Alu::And), &[none, neg], Rep::Bool);
-            return self.sel(c, minus, f);
+            return self.integer_remainder(a, b, r);
         }
         let (p, q) = (self.to_f64(a), self.to_f64(b));
         let f = self.fmod(p, q, x.num.lo >= 0.0 && !x.num.nz, y.num.lo >= 0.0);
         self.conv(f, r)
+    }
+    /// The arguments are integers and the divisor is nonzero. Preserve the sign of a zero result.
+    fn integer_remainder(&mut self, a: V, b: V, r: Rep) -> V {
+        let (x, y) = (self.ty(a), self.ty(b));
+        let w = if x.num.fits_i32() && y.num.fits_i32() { Rep::I32 } else { Rep::I64 };
+        let (p, q) = (self.get(a, w), self.get(b, w));
+        let z = match self.out.int(q) {
+            Some(n) if n > 0 && n & (n - 1) == 0 && x.num.lo >= 0.0 => self.aluk(Alu::And, p, n - 1),
+            Some(n) => self.aluk(Alu::Rem, p, n),
+            _ => self.alu(Alu::Rem, p, q),
+        };
+        if r != Rep::F64 {
+            return self.conv(z, r);
+        }
+        // The remainder of something negative is never zero, only minus zero.
+        let (f, none, neg, minus) = (self.conv(z, r), self.cmpk(Cc::Eq, z, 0), self.cmpk(Cc::Lt, p, 0), self.f(-0.0));
+        let c = self.e(Op::A(Alu::And), &[none, neg], Rep::Bool);
+        self.sel(c, minus, f)
     }
     /// Remainder of doubles. The quotient is a whole number `n`, and `x - n * y`, rounded once, is exact if `n` is the
     /// right one, and outside of what a remainder can be if it isn't.
     fn fmod(&mut self, p: V, q: V, up: bool, over: bool) -> V {
         let x = if up { p } else { self.e(Op::F1(Fun::Abs), &[p], Rep::F64) };
         let y = if over { q } else { self.e(Op::F1(Fun::Abs), &[q], Rep::F64) };
-        let n = self.fpu(Fpu::Div, x, y);
+        let scale = match self.out.op(q) {
+            Op::Num(d) if self.estimate => remainder_scale(d.get()),
+            _ => None,
+        };
+        let n = if let Some(k) = scale {
+            let k = self.f(k);
+            self.fpu(Fpu::Mul, x, k)
+        } else {
+            self.fpu(Fpu::Div, x, y)
+        };
         let n = self.e(Op::F1(Fun::Trunc), &[n], Rep::F64);
         let (r, zero) = (self.e(Op::MSub, &[n, y, x], Rep::F64), self.f(0.0));
         let done = |s: &mut Self| {
@@ -797,7 +823,7 @@ impl<'a> Low<'a> {
         self.value_switch(v, cases, default);
         true
     }
-    fn is_const(&mut self, v: V, c: Const) -> V {
+    pub(super) fn is_const(&mut self, v: V, c: Const) -> V {
         let t = self.ty(v);
         match c {
             Const::Undef => self.is_kind(v, UNDEF),
@@ -898,4 +924,16 @@ pub fn js_int(n: f64) -> i32 {
     }
     let m = n.trunc() % 4294967296.0;
     (if m < 0.0 { m + 4294967296.0 } else { m }) as u64 as u32 as i32
+}
+
+// See LLP 0038.017 §5 — only for a checked, fused remainder.
+// At a representable integer quotient a relative deficit of at most 2^-54 rounds back
+// to that integer. Never round up the reciprocal. A zero error leaves powers of two alone.
+fn remainder_scale(d: f64) -> Option<f64> {
+    if !(3.0..=i32::MAX as f64).contains(&d) || d.trunc() != d {
+        return None;
+    }
+    let k = d.recip();
+    let error = k.mul_add(d, -1.0);
+    (-0.25 * f64::EPSILON..0.0).contains(&error).then_some(k)
 }

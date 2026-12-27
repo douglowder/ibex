@@ -1,9 +1,8 @@
 //! The built-in functions, all called the same way: the VM, `this`, the arguments, and the shapes for arrays in
 //! the result. A program links only the ones it can name.
 
-use crate::array::{self, Held, place};
+use crate::array::{self, place};
 use crate::letters;
-use crate::listing;
 use crate::lists;
 use crate::num;
 use crate::fail::{self, Say};
@@ -11,7 +10,7 @@ use crate::object;
 use crate::ops::{self, to_number, to_str, truthy};
 use crate::text::{self, Out, Text};
 use crate::vm::*;
-use crate::{frozen, json, map, promise, regex, show, sys, typed as ta};
+use crate::{frozen, json, map, promise, regex, symbol, sys, typed as ta};
 use alloc::vec::Vec;
 use ibex4_abi::{self as abi, Kind, shape};
 
@@ -21,6 +20,7 @@ macro_rules! names {
     ($($id:ident $name:literal,)*) => { const NAMES: &[&str] = &[$($name,)*]; };
 }
 abi::builtins!(names);
+pub const COUNT: usize = NAMES.len();
 
 pub fn name(id: u32) -> &'static str {
     NAMES[id as usize]
@@ -49,6 +49,13 @@ pub fn member(vm: Vm, class: &str, name: R) -> V {
         id => abi::reference(object_for(vm, id - 1)),
     }
 }
+/// What a built-in class has under a name, by the whole name in the list.
+pub fn part(vm: Vm, class: &str, name: &str) -> Option<R> {
+    NAMES.iter().position(|n| n.split_once('.') == Some((class, name))).map(|i| object_for(vm, i as u32))
+}
+pub fn part_value(vm: Vm, class: &str, name: &str) -> V {
+    part(vm, class, name).map_or(UNDEF, abi::reference)
+}
 /// The function object of a built-in class.
 pub fn class_named(vm: Vm, name: &str) -> Option<V> {
     NAMES.iter().position(|n| *n == name).map(|i| abi::reference(object_for(vm, i as u32)))
@@ -63,7 +70,7 @@ const MISSING: u32 = u32::MAX;
 #[inline(always)]
 pub fn ordinary(vm: Vm, name: R) -> bool {
     match vm.w(name + abi::STR_HOME) {
-        h if h & (abi::IS_ATOM | text::ASKED) == abi::IS_ATOM | text::ASKED => h & text::ORDINARY != 0,
+        h if h & (abi::IS_ATOM | abi::ASKED) == abi::IS_ATOM | abi::ASKED => h & abi::ORDINARY != 0,
         _ => unasked(vm, name),
     }
 }
@@ -71,8 +78,11 @@ pub fn ordinary(vm: Vm, name: R) -> bool {
 fn unasked(vm: Vm, name: R) -> bool {
     text::is_ordinary(vm, name, || {
         let methods = NAMES.iter().filter_map(|n| n.split_once('#')).map(|n| n.1);
-        methods.chain(abi::STANDARD.iter().flat_map(|s| s.1.split(' ')))
+        methods.chain(abi::OWN.iter().flat_map(|s| s.1.split(' ')).filter(|n| !abi::VALUES.contains(n))).chain(abi::ABOUT_BYTES)
     })
+}
+pub fn number_of(name: &str) -> u32 {
+    NAMES.iter().position(|x| *x == name).unwrap() as u32
 }
 /// One more than the number of a class's method, 0 without one, or `MISSING`.
 fn method(vm: Vm, class: &str, name: R) -> u32 {
@@ -82,17 +92,20 @@ fn method(vm: Vm, class: &str, name: R) -> u32 {
             "Map" => "Map#entries",
             "Set" => "Set#values",
             "Iterator" => "%itself",
-            "String" => return MISSING,
+            "String" => "%points",
             _ => return 0,
         };
-        return NAMES.iter().position(|x| *x == n).map_or(0, |i| i as u32 + 1);
+        return number_of(n) + 1;
+    }
+    if name == vm.s().names.async_iterator && class == "AsyncGenerator" {
+        return number_of("%asyncItself") + 1;
     }
     // Nearly every name that isn't found on an object isn't one of ours either.
     if ordinary(vm, name) {
         return 0;
     }
     let [a, b, ..] = *class.as_bytes() else { unreachable!() };
-    let key = crate::table::Pairs::key(u32::MAX - 2 - ((a & 31) as u32 * 32 + (b & 31) as u32), name);
+    let key = crate::table::Pairs::key(u32::MAX - 2 - ((class.len() as u32 * 32 + (a & 31) as u32) * 32 + (b & 31) as u32), name);
     if let Some(id) = vm.s().steps.get(key) {
         return id;
     }
@@ -100,7 +113,7 @@ fn method(vm: Vm, class: &str, name: R) -> u32 {
     let is = |n: &'static str| t.same(Text::One(n.as_bytes())) || class == "Set" && n == "values" && t.same(Text::One(b"keys"));
     let of = |class: &str| NAMES.iter().position(|n| n.strip_prefix(class).and_then(|n| n.strip_prefix('#')).is_some_and(is));
     let list = || if class == "Typed" && !abi::NOT_TYPED.into_iter().any(is) { of("Array") } else { None };
-    let missing = || abi::STANDARD.iter().any(|(c, list)| (*c == class || *c == "Object") && list.split(' ').any(is));
+    let missing = || abi::has_method(class, is);
     let id = match of(class).or_else(list).or_else(|| of("Object")) {
         Some(i) => i as u32 + 1,
         None if missing() => MISSING,
@@ -118,6 +131,9 @@ pub fn of_class(vm: Vm, f: R, name: R) -> Option<V> {
             return Some(abi::int(abi::TYPED_SIZES[k] as i32));
         }
     }
+    if is("prototype") {
+        return part(vm, class, "prototype").map(abi::reference);
+    }
     if let Some(c) = abi::CONSTANTS.iter().find(|c| c.0.split_once('.').is_some_and(|(c, n)| c == class && is(n))) {
         return Some(num(c.1));
     }
@@ -128,13 +144,13 @@ pub fn of_class(vm: Vm, f: R, name: R) -> Option<V> {
     let id = NAMES.iter().position(|n| n.split_once(dot).is_some_and(|(c, n)| c == of && is(n)))?;
     Some(abi::reference(object_for(vm, id as u32)))
 }
-fn object_for(vm: Vm, id: u32) -> R {
+pub fn object_for(vm: Vm, id: u32) -> R {
     let list = &mut vm.s().builtins;
     if list[id as usize] == 0 {
         // There's only one object for each, and compiled code may already know it.
         let mut r = unsafe { *vm_program().builtins.add(id as usize) }[1] as R;
         if r == 0 {
-            r = crate::gc::object(vm, shape::BUILTIN, 16);
+            r = crate::gc::object(vm, if abi::standard(name(id)).is_some() { shape::STANDARD } else { shape::BUILTIN }, 16);
             vm.set_w(r + 8, id);
             vm.s().gc.fresh.push(r);
         }
@@ -143,10 +159,10 @@ fn object_for(vm: Vm, id: u32) -> R {
     list[id as usize]
 }
 
-fn arg(a: &[V], i: usize) -> V {
+pub fn arg(a: &[V], i: usize) -> V {
     a.get(i).copied().unwrap_or(UNDEF)
 }
-fn number_arg(vm: Vm, a: &[V], i: usize) -> Res<f64> {
+pub fn number_arg(vm: Vm, a: &[V], i: usize) -> Res<f64> {
     to_number(vm, arg(a, i))
 }
 /// An optional position, relative to the end when it's negative.
@@ -171,11 +187,14 @@ pub fn cut(vm: Vm, a: &[V], n: u32) -> Res<(u32, u32)> {
 fn from_end(at: i64, len: u32) -> u32 {
     if at < 0 { (len as i64 + at + 1).max(0) as u32 } else { (at + 1).min(len as i64) as u32 }
 }
-fn str_arg(vm: Vm, a: &[V], i: usize) -> Res<R> {
+pub fn str_arg(vm: Vm, a: &[V], i: usize) -> Res<R> {
     let r = to_str(vm, arg(a, i))?;
     Ok(text::flat(vm, r))
 }
-fn string_of(r: R) -> Res<V> {
+fn is_symbol(vm: Vm, v: V) -> bool {
+    is_ref(v) && symbol::is(vm, v as R)
+}
+pub fn string_of(r: R) -> Res<V> {
     Ok(abi::reference(r))
 }
 fn error_of(vm: Vm, kind: i32, a: &[V]) -> Res<V> {
@@ -193,14 +212,14 @@ fn array_of(vm: Vm, this: V) -> Res<R> {
     sys::unsupported("an array method called on something that isn't an array")
 }
 /// The string that a method was called on.
-fn this_text(vm: Vm, this: V) -> Res<R> {
+pub fn this_text(vm: Vm, this: V) -> Res<R> {
     if nullish(this) {
         return fail::nullish(vm, this, None, false);
     }
     let r = to_str(vm, this)?;
     Ok(text::flat(vm, r))
 }
-fn undefined() -> Res<V> {
+pub fn undefined() -> Res<V> {
     Ok(UNDEF)
 }
 
@@ -211,6 +230,7 @@ macro_rules! builtins {
         pub fn $id($vm: Vm, $this: V, $a: &[V], $made: u32) -> Res<V> $body)*
     };
 }
+pub(crate) use builtins;
 macro_rules! math {
     ($($id:ident $x:ident $body:expr;)*) => {
         builtins! { $(fn $id(vm, this, a, made) { let $x = number_arg(vm, a, 0)?; Ok(num($body)) })* }
@@ -309,9 +329,6 @@ math! {
     math_fround x x as f32 as f64;
 }
 
-fn log_to(vm: Vm, fd: i32, a: &[V]) -> Res<V> {
-    show::log(vm, fd, a).map(|_| UNDEF)
-}
 fn fold(vm: Vm, a: &[V], start: f64, f: impl Fn(f64, f64) -> f64) -> Res<V> {
     let mut x = start;
     for &v in a {
@@ -333,11 +350,11 @@ fn random(vm: Vm) -> f64 {
     (a.wrapping_add(b) >> 11) as f64 / (1u64 << 53) as f64
 }
 fn typed(vm: Vm, k: u32, a: &[V]) -> Res<V> {
-    ta::from_values(vm, shape::TYPED + k, arg(a, 0)).map(abi::reference)
+    ta::from_values(vm, shape::TYPED + k, arg(a, 0), arg(a, 1), arg(a, 2)).map(abi::reference)
 }
 
 /// The two parts of an entry.
-fn pair(vm: Vm, p: V) -> Res<(V, V)> {
+pub fn pair(vm: Vm, p: V) -> Res<(V, V)> {
     if !is_ref(p) || !object::is_object(vm, p as R) {
         return fail::fail(vm, fail::TYPE, &[Say::Text("Iterator value "), Say::Value(p), Say::Text(" is not an entry object")]);
     }
@@ -411,7 +428,7 @@ fn not_regex(vm: Vm, a: &[V], name: &'static str) -> Res<R> {
     str_arg(vm, a, 0)
 }
 /// `Object.is`.
-fn is_same(vm: Vm, x: V, y: V) -> bool {
+pub fn is_same(vm: Vm, x: V, y: V) -> bool {
     let zero = |v: V| (!is_ref(v)).then(|| crate::vm::number(v)).filter(|&n| n == 0.0);
     if let (Some(x), Some(y)) = (zero(x), zero(y)) { x.is_sign_negative() == y.is_sign_negative() } else { ops::same_value_zero(vm, x, y) }
 }
@@ -421,12 +438,18 @@ fn put_back(vm: Vm, r: R, m: u32, of: impl Fn(u32) -> V, some: u32) {
 }
 /// First the same values, each where the original has it, and then copies in the place of objects.
 fn clone_props(vm: Vm, v: V, base: usize, copied: impl Fn(R), seen: R) -> Res<()> {
-    let names = object::key_list(vm, v)?;
-    for &n in &names {
-        let x = object::get(vm, v, n)?;
-        vm.s().temps.push(x);
-    }
-    let o = object::build(vm, &names, base);
+    let mut names = object::key_list(vm, v)?;
+    let mut failed = Ok(());
+    // A getter can take away others.
+    names.retain(|&n| {
+        let there = failed.is_ok() && (!object::is_plain(vm, v as R) || object::own(vm, v as R, n).is_some());
+        if there {
+            object::get(vm, v, n).map(|x| vm.s().temps.push(x)).unwrap_or_else(|e| failed = Err(e));
+        }
+        there
+    });
+    failed?;
+    let o = object::build(vm, &names, base, object::is_parsed(vm, v as R));
     copied(o);
     for (i, &n) in names.iter().enumerate() {
         let old = vm.s().temps[base + i];
@@ -463,6 +486,9 @@ fn go_on(vm: Vm, this: V, sent: V, mode: i32) -> Res<V> {
 /// A copy of a value and everything in it. `seen` is a map from what has been copied to its copy, which is in there
 /// before what's inside it is copied, since that can lead back to it.
 fn clone(vm: Vm, v: V, seen: R) -> Res<V> {
+    if is_symbol(vm, v) {
+        sys::unsupported("cloning a symbol");
+    }
     if !is_ref(v) || !object::is_object(vm, v as R) {
         return Ok(v);
     }
@@ -491,11 +517,11 @@ fn clone(vm: Vm, v: V, seen: R) -> Res<V> {
             }
         }
         Kind::Typed => {
-            let n = array::len(vm, r);
-            let t = array::new_typed(vm, vm.shape(r), n);
-            (0..n).for_each(|i| array::put(vm, t, i, array::raw(vm, r, i)));
-            copied(t);
+            // Others that look at the same buffer look at the same copy.
+            let b = clone(vm, abi::reference(ta::buffer(vm, r)), seen)?;
+            copied(ta::from_values(vm, vm.shape(r), b, num(ta::offset(vm, r) as f64), num(array::len(vm, r) as f64))?);
         }
+        Kind::Buffer => copied(ta::cut(vm, r, 0, array::len(vm, r))),
         Kind::Map | Kind::Set => {
             let set = vm.kind(r) == Kind::Set;
             let m = map::new(vm, set);
@@ -583,151 +609,54 @@ builtins! {
 
     // ----- objects -----
     fn json_stringify(vm, this, a, made) { json::stringify(vm, arg(a, 0), arg(a, 1), arg(a, 2)) }
-    fn json_parse(vm, this, a, made) { crate::parse::parse(vm, str_arg(vm, a, 0)?) }
-    fn object_assign(vm, this, a, made) {
-        if is_ref(arg(a, 0)) && nullish(a[0]) {
-            return fail::to_object(vm);
-        }
-        if !is_ref(a[0]) || !object::is_object(vm, a[0] as R) {
-            sys::unsupported("an object around a primitive value");
-        }
-        let plain = object::is_plain(vm, a[0] as R);
-        for &from in &a[1..] {
-            if plain {
-                listing::copy_props(vm, a[0] as R, from, listing::ASSIGN)?;
-                continue;
-            }
-            let names = if nullish(from) { Vec::new() } else { object::key_list(vm, from)? };
-            for n in names {
-                let x = object::get(vm, from, n)?;
-                object::set(vm, a[0], n, x, false)?;
-            }
-        }
-        Ok(a[0])
+    fn json_parse(vm, this, a, made) {
+        if crate::callable(vm, arg(a, 1)) { sys::unsupported("`JSON.parse` with a function, called as a value") }
+        crate::parse::parse(vm, str_arg(vm, a, 0)?)
     }
-    fn object_keys(vm, this, a, made) { string_of(listing::list(vm, arg(a, 0), listing::KEYS, made)?) }
-    fn object_values(vm, this, a, made) { string_of(listing::list(vm, arg(a, 0), listing::VALUES, made)?) }
-    fn object_entries(vm, this, a, made) { string_of(listing::list(vm, arg(a, 0), listing::ENTRIES, made)?) }
-    fn object_from_entries(vm, this, a, made) {
-        let list = arg(a, 0);
-        if is_ref(list) && vm.kind(list as R) == Kind::Arr {
-            if let Some(o) = object::alike(vm, list as R) {
-                return string_of(o);
-            }
-        }
-        let (base, mut held) = (vm.s().temps.len(), Held::new(vm));
-        let mut names = core::mem::take(&mut vm.s().naming);
-        names.clear();
-        map::go_over(vm, arg(a, 0), |p| {
-            let (k, x) = pair(vm, p)?;
-            names.push(object::key(vm, k)?);
-            held.push(if is_ref(x) { x } else { crate::vm::number(x).to_bits() });
-            Ok(())
-        })?;
-        let o = object::build(vm, &names, base);
-        vm.s().naming = names;
-        string_of(o)
-    }
-    fn object_define_property(vm, this, a, made) {
-        let (o, d) = (arg(a, 0), arg(a, 2));
-        if !is_ref(o) || !object::is_object(vm, o as R) || !is_ref(d) || !object::is_object(vm, d as R) {
-            return vm.type_error("Object.defineProperty called on non-object");
-        }
-        let name = object::key(vm, arg(a, 1))?;
-        let n = &vm.s().names;
-        let r = match vm.kind(o as R) {
-            Kind::Object | Kind::Function => o as R,
-            Kind::Arr | Kind::Map | Kind::Set if object::index(vm, name).is_none() && name != n.length && name != n.size => object::adding(vm, o as R),
-            _ => sys::unsupported("`Object.defineProperty` on this kind of object"),
-        };
-        let old = object::own(vm, r, name);
-        let fixed = old.as_ref().is_some_and(|s| s.attrs & object::FIXED != 0);
-        let refuse = || fail::fail(vm, fail::TYPE, &[Say::Text("Cannot redefine property: "), Say::Value(abi::reference(name))]);
-        if old.is_none() && object::is_closed(vm, r) {
-            return fail::fail(vm, fail::TYPE, &[Say::Text("Cannot define property "), Say::Value(abi::reference(name)), Say::Text(", object is not extensible")]);
-        }
-        let given = |k: R| object::own(vm, d as R, k).map(|s| s.attrs).is_some();
-        let was = old.as_ref().filter(|s| s.attrs & object::ACCESSOR != 0).map(|s| object::pair(vm, s.get(vm)));
-        if given(n.get) || given(n.set) || was.is_some() && !given(n.value) && !given(n.writable) {
-            let (get, set) = (object::get(vm, d, n.get)?, object::get(vm, d, n.set)?);
-            for (f, setter) in [(get, false), (set, true)] {
-                if f != UNDEF && !crate::callable(vm, f) {
-                    return fail::fail(vm, fail::TYPE, &[Say::Text(if setter { "Setter" } else { "Getter" }), Say::Text(" must be a function: "), Say::Value(f)]);
-                }
-            }
-            if given(n.value) || given(n.writable) {
-                return fail::fail(vm, fail::TYPE, &[Say::Text("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, "), Say::Value(d)]);
-            }
-            let mut attrs = 0;
-            for (k, bit) in [(n.enumerable, object::HIDDEN), (n.configurable, object::FIXED)] {
-                let on = match object::own(vm, d as R, k).map(|s| s.get(vm)) {
-                    Some(x) => truthy(vm, x),
-                    None => old.as_ref().is_some_and(|s| s.attrs & bit == 0),
-                };
-                attrs |= if on { 0 } else { bit };
-            }
-            // One that it had stays unless the program says otherwise.
-            let pair = was.unwrap_or((UNDEF, UNDEF));
-            let (get, set) = (if given(n.get) { get } else { pair.0 }, if given(n.set) { set } else { pair.1 });
-            if let Some(s) = old.filter(|_| fixed) {
-                let same = was.is_some() && pair == (get, set) && (s.attrs ^ attrs) & (object::FIXED | object::HIDDEN) == 0;
-                return if same { Ok(o) } else { refuse() };
-            }
-            if r != o as R {
-                sys::unsupported("a getter or setter of this kind of object");
-            }
-            object::define(vm, r, name, UNDEF, attrs);
-            object::define_accessor(vm, r, name, get, false, attrs);
-            object::define_accessor(vm, r, name, set, true, attrs);
-            return Ok(o);
-        }
-        let mut attrs = 0;
-        for (k, bit) in [(n.writable, object::READ_ONLY), (n.enumerable, object::HIDDEN), (n.configurable, object::FIXED)] {
-            let given = object::own(vm, d as R, k).map(|s| s.get(vm));
-            let on = match given {
-                Some(x) => truthy(vm, x),
-                None => old.as_ref().is_some_and(|s| s.attrs & bit == 0),
-            };
-            attrs |= if on { 0 } else { bit };
-        }
-        let x = match object::own(vm, d as R, n.value) {
-            Some(s) => s.get(vm),
-            None => old.as_ref().map_or(UNDEF, |s| s.get(vm)),
-        };
-        if let Some(s) = old.filter(|_| fixed) {
-            // Little of it can still change: only a value that isn't read-only, and that into one that is.
-            let locked = s.attrs & object::READ_ONLY != 0;
-            let same = is_same(vm, x, s.get(vm)) && attrs & object::READ_ONLY != 0;
-            if (s.attrs ^ attrs) & (object::FIXED | object::HIDDEN | object::ACCESSOR) != 0 || locked && !same {
-                return refuse();
-            }
-        }
-        object::define(vm, r, name, x, attrs);
-        Ok(o)
-    }
-    fn object_freeze(vm, this, a, made) {
-        let v = arg(a, 0);
-        if is_ref(v) && object::is_object(vm, v as R) {
-            frozen::freeze(vm, v as R)?;
-        }
-        Ok(v)
-    }
-    // Nothing else can close an object yet.
-    fn object_is_frozen(vm, this, a, made) { Ok(boolean_value(!is_ref(arg(a, 0)) || !object::is_object(vm, a[0] as R) || frozen::is(vm, a[0] as R))) }
-    fn object_is_sealed(vm, this, a, made) { object_is_frozen(vm, this, a, made) }
-    fn object_is_extensible(vm, this, a, made) { object_is_frozen(vm, this, a, made).map(|x| boolean_value(x == FALSE)) }
     // The class that something was made with. Its prototype knows, whatever the object itself has under that name.
     fn class(vm, this, a, made) { object::get(vm, abi::reference(object::proto(vm, arg(a, 0) as R)), vm.s().names.constructor) }
     fn object_is(vm, this, a, made) { Ok(boolean_value(is_same(vm, arg(a, 0), arg(a, 1)))) }
     fn number_value_of(vm, this, a, made) { if is_ref(this) { sys::unsupported("`valueOf` called on something else") } else { Ok(this) } }
-    fn string_value_of(vm, this, a, made) { if is_ref(this) && text::is(vm, this as R) { Ok(this) } else { sys::unsupported("`valueOf` called on something else") } }
+    fn string_value_of(vm, this, a, made) { if ops::is_str(vm, this) { Ok(this) } else { vm.type_error("String.prototype.valueOf requires that 'this' be a String") } }
+    fn string_to_string(vm, this, a, made) { if ops::is_str(vm, this) { Ok(this) } else { vm.type_error("String.prototype.toString requires that 'this' be a String") } }
+    fn boolean_value_of(vm, this, a, made) { if matches!(this, TRUE | FALSE) { Ok(this) } else { vm.type_error("Boolean.prototype.valueOf requires that 'this' be a Boolean") } }
+    fn boolean_to_string(vm, this, a, made) {
+        match this {
+            TRUE | FALSE => string_of(to_str(vm, this)?),
+            _ => vm.type_error("Boolean.prototype.toString requires that 'this' be a Boolean"),
+        }
+    }
+    fn array_to_string(vm, this, a, made) {
+        match if is_ref(this) { vm.kind(this as R) } else { Kind::Free } {
+            Kind::Arr | Kind::Typed => ops::standard_text(vm, this as R),
+            _ => sys::unsupported("`Array.prototype.toString` called on something else"),
+        }
+    }
+    fn error_to_string(vm, this, a, made) {
+        if !is_ref(this) || vm.kind(this as R) != Kind::Object || object::error_kind(vm, this as R).is_none() {
+            sys::unsupported("`Error.prototype.toString` called on something else");
+        }
+        ops::standard_text(vm, this as R)
+    }
+    fn regex_to_string(vm, this, a, made) {
+        if !is_ref(this) || vm.kind(this as R) != Kind::Regex {
+            sys::unsupported("`RegExp.prototype.toString` called on something else");
+        }
+        string_of(to_str(vm, this)?)
+    }
+    fn function_to_string(vm, this, a, made) {
+        if !crate::callable(vm, this) {
+            return vm.type_error("Function.prototype.toString requires that 'this' be a Function");
+        }
+        string_of(to_str(vm, this)?)
+    }
     fn object_value_of(vm, this, a, made) {
         if is_ref(this) && nullish(this) {
             return fail::to_object(vm);
         }
         Ok(this)
     }
-    fn object_to_string(vm, this, a, made) { string_of(to_str(vm, this)?) }
+    fn object_to_string(vm, this, a, made) { string_of(ops::class_text(vm, this)?) }
     fn object_has_own(vm, this, a, made) {
         let name = object::key(vm, arg(a, 0))?;
         if !is_ref(this) {
@@ -747,8 +676,6 @@ builtins! {
     fn syntax_error(vm, this, a, made) { error_of(vm, 4, a) }
     fn eval_error(vm, this, a, made) { error_of(vm, 5, a) }
     fn uri_error(vm, this, a, made) { error_of(vm, 6, a) }
-    fn console_log(vm, this, a, made) { log_to(vm, 1, a) }
-    fn console_error(vm, this, a, made) { log_to(vm, 2, a) }
     fn performance_now(vm, this, a, made) { Ok(num(crate::elapsed(vm))) }
     fn date_now(vm, this, a, made) { Ok(num((unsafe { sys::clock_gettime_nsec_np(0) } / 1_000_000) as f64)) }
 
@@ -761,6 +688,11 @@ builtins! {
         let list = array::items(vm, a[1], 0)?;
         crate::call(vm, this, arg(a, 0), &list.iter().collect::<Vec<V>>())
     }
+    fn function_bind(vm, this, a, made) { sys::unsupported("`bind` that isn't called directly") }
+    fn proxy(vm, this, a, made) { crate::proxy::new(vm, arg(a, 0), arg(a, 1)) }
+    fn target(vm, this, a, made) { crate::proxy::met() }
+    fn handler(vm, this, a, made) { crate::proxy::met() }
+    fn trap(vm, this, a, made) { crate::proxy::met() }
     fn promise(vm, this, a, made) { sys::unsupported("making a promise") }
     fn promise_resolve(vm, this, a, made) { Ok(promise::of(vm, arg(a, 0))) }
     fn promise_reject(vm, this, a, made) {
@@ -781,6 +713,10 @@ builtins! {
     fn reject(vm, this, a, made) { promise::decide(vm, arg(a, 0) as R, abi::REJECTED, arg(a, 1)); Ok(UNDEF) }
     fn settled(vm, this, a, made) { Ok(promise::settled(vm, arg(a, 0))) }
     fn fulfilled(vm, this, a, made) { Ok(boolean_value(promise::outcome(vm, arg(a, 0) as R).0)) }
+    fn adopt(vm, this, a, made) { sys::unsupported("waiting for this") }
+    fn lock(vm, this, a, made) { Ok(boolean_value(promise::lock(vm, arg(a, 0) as R))) }
+    fn finish(vm, this, a, made) { promise::finish_with(vm, arg(a, 0) as R, arg(a, 1)); Ok(UNDEF) }
+    fn fail(vm, this, a, made) { promise::settle(vm, arg(a, 0) as R, abi::REJECTED, arg(a, 1)); Ok(UNDEF) }
     fn queue_microtask(vm, this, a, made) { promise::microtask(vm, arg(a, 0)) }
     fn set_timeout(vm, this, a, made) { promise::timer(vm, a, false) }
     fn set_interval(vm, this, a, made) { promise::timer(vm, a, true) }
@@ -810,12 +746,20 @@ builtins! {
         let n = array::length(vm, crate::vm::number(a[0]))?;
         string_of(array::filled(vm, made & 255, n, a[1]))
     }
-    fn array_is_array(vm, this, a, made) { Ok(boolean_value(is_ref(arg(a, 0)) && vm.kind(a[0] as R) == Kind::Arr)) }
+    fn array_is_array(vm, this, a, made) {
+        let x = arg(a, 0);
+        Ok(boolean_value(is_ref(x) && (vm.kind(x as R) == Kind::Arr || x == part_value(vm, "Array", "prototype"))))
+    }
     fn array_from(vm, this, a, made) { sys::unsupported("Array.from") }
-    fn object_create(vm, this, a, made) { Ok(abi::reference(crate::regex::bare(vm))) }
+    fn object_create(vm, this, a, made) { crate::proto::create(vm, arg(a, 0)).map(|x| abi::reference(crate::proto::under(vm, x))) }
     fn iterable(vm, this, a, made) { sys::unsupported("going over this") }
     fn points(vm, this, a, made) { sys::unsupported("going over a string this way") }
-    fn itself(vm, this, a, made) { Ok(this) }
+    fn itself(vm, this, a, made) {
+        if !is_ref(this) || !matches!(vm.kind(this as R), Kind::Iter | Kind::Generator) {
+            sys::unsupported("`Symbol.iterator` of an iterator, called on something else");
+        }
+        Ok(this)
+    }
     fn iterator(vm, this, a, made) {
         let x = arg(a, 0);
         if is_ref(x) && object::is_plain(vm, x as R) { object::get(vm, x, vm.s().names.iterator) } else { Ok(UNDEF) }
@@ -838,8 +782,9 @@ builtins! {
     fn object_group_by(vm, this, a, made) { sys::unsupported("Object.groupBy") }
     fn map_group_by(vm, this, a, made) { sys::unsupported("Map.groupBy") }
     fn array_of_items(vm, this, a, made) { string_of(array::of(vm, made & 255, a)) }
-    fn like(vm, this, a, made) { string_of(array::new_typed(vm, vm.shape(a[0] as R), crate::vm::number(a[1]) as u32)) }
+    fn like(vm, this, a, made) { string_of(ta::new(vm, vm.shape(a[0] as R), crate::vm::number(a[1]) as u32)) }
     fn call(vm, this, a, made) { crate::call(vm, a[0], a[1], &a[2..]) }
+    fn apply(vm, this, a, made) { function_apply(vm, a[0], &a[1..], made) }
     fn array_push(vm, this, a, made) {
         let r = array_of(vm, this)?;
         frozen::guard(vm, r, "push", a, a.len() as u32)?;
@@ -1151,12 +1096,29 @@ builtins! {
         let r = array_of(vm, this)?;
         let n = array::len(vm, r) as usize;
         let (from, to) = (position(vm, a, 0, n, 0)?, position(vm, a, 1, n, n)?);
-        let v = array::new_typed(vm, vm.shape(r), 0);
-        if to > from {
-            vm.set_w(v + abi::ARR_LEN, (to - from) as u32);
-            vm.set_w(v + abi::ARR_STORE, vm.w(r + abi::ARR_STORE) + from as u32 * abi::TYPED_SIZES[(vm.shape(r) - shape::TYPED) as usize] as u32);
+        string_of(ta::sub(vm, r, from as u32, to.max(from) as u32 - from as u32))
+    }
+    fn array_buffer(vm, this, a, made) { string_of(ta::buffer_of(vm, arg(a, 0), arg(a, 1))?) }
+    fn array_buffer_is_view(vm, this, a, made) { Ok(boolean_value(is_ref(arg(a, 0)) && (vm.kind(arg(a, 0) as R) == Kind::Typed || object::native(vm, arg(a, 0) as R) == Some("DataView")))) }
+    fn buffer_of(vm, this, a, made) { sys::unsupported("this function here") }
+    fn load(vm, this, a, made) { sys::unsupported("this function here") }
+    fn store(vm, this, a, made) { sys::unsupported("this function here") }
+    fn value(vm, this, a, made) { sys::unsupported("this function here") }
+    fn date_parse(vm, this, a, made) { sys::unsupported("this function here") }
+    fn date_of(vm, this, a, made) { sys::unsupported("this function here") }
+    fn date_with(vm, this, a, made) { sys::unsupported("this function here") }
+    fn date_clip(vm, this, a, made) { sys::unsupported("this function here") }
+    fn date_local(vm, this, a, made) { sys::unsupported("this function here") }
+    fn date_utc(vm, this, a, made) { sys::unsupported("this function here") }
+    fn date_part(vm, this, a, made) { sys::unsupported("this function here") }
+    fn date_text(vm, this, a, made) { sys::unsupported("this function here") }
+    fn array_buffer_slice(vm, this, a, made) {
+        if !is_ref(this) || vm.kind(this as R) != Kind::Buffer {
+            return fail::not_receiver(vm, this, text::new(vm, "ArrayBuffer.prototype.slice"));
         }
-        string_of(v)
+        let n = array::len(vm, this as R) as usize;
+        let (from, to) = (position(vm, a, 0, n, 0)?, position(vm, a, 1, n, n)?);
+        string_of(ta::cut(vm, this as R, from as u32, to as u32))
     }
     fn typed_slice(vm, this, a, made) {
         let r = array_of(vm, this)?;
@@ -1208,34 +1170,73 @@ builtins! {
         }
         string_of(m)
     }
-    fn map_get(vm, this, a, made) { Ok(map::get(vm, collection(vm, this)?, arg(a, 0)).unwrap_or(UNDEF)) }
-    fn map_set(vm, this, a, made) { map::set(vm, collection(vm, this)?, arg(a, 0), arg(a, 1)); Ok(this) }
-    fn map_has(vm, this, a, made) { Ok(boolean_value(map::get(vm, collection(vm, this)?, arg(a, 0)).is_some())) }
-    fn map_delete(vm, this, a, made) { Ok(boolean_value(map::delete(vm, collection(vm, this)?, arg(a, 0)))) }
-    fn map_clear(vm, this, a, made) { map::clear(vm, collection(vm, this)?); undefined() }
-    fn map_keys(vm, this, a, made) { string_of(map::iterate(vm, this, 1, 0)?) }
-    fn map_values(vm, this, a, made) { string_of(map::iterate(vm, this, 0, 0)?) }
-    fn map_entries(vm, this, a, made) { string_of(map::iterate(vm, this, 2 | made & !255, 0)?) }
-    fn map_for_each(vm, this, a, made) {
-        collection(vm, this)?;
-        fail::need(vm, arg(a, 0), abi::NEED_CALLBACK)?;
-        let (keys, vals) = (map::iterate(vm, this, 1, 0)?, map::iterate(vm, this, 0, 0)?);
-        while !map::step(vm, keys)? {
-            map::step(vm, vals)?;
-            crate::call(vm, arg(a, 0), arg(a, 1), &[map::item(vm, vals), map::item(vm, keys), this])?;
+    fn weak_map(vm, this, a, made) {
+        let m = string_of(map::new_weak(vm, false))?;
+        if !nullish(arg(a, 0)) {
+            map::go_over(vm, a[0], |p| pair(vm, p).and_then(|(k, x)| weak_map_set(vm, m, &[k, x], 0).map(drop)))?;
         }
-        undefined()
+        Ok(m)
     }
-    fn set_has(vm, this, a, made) { map_has(vm, this, a, made) }
-    fn set_add(vm, this, a, made) { map::set(vm, collection(vm, this)?, arg(a, 0), UNDEF); Ok(this) }
-    fn set_delete(vm, this, a, made) { map_delete(vm, this, a, made) }
-    fn set_clear(vm, this, a, made) { map_clear(vm, this, a, made) }
-    fn set_values(vm, this, a, made) { map_values(vm, this, a, made) }
-    fn set_entries(vm, this, a, made) { map_entries(vm, this, a, made) }
-    fn set_for_each(vm, this, a, made) { map_for_each(vm, this, a, made) }
+    fn weak_set(vm, this, a, made) {
+        let m = string_of(map::new_weak(vm, true))?;
+        if !nullish(arg(a, 0)) {
+            map::go_over(vm, a[0], |x| weak_set_add(vm, m, &[x], 0).map(drop))?;
+        }
+        Ok(m)
+    }
+    fn weak_map_get(vm, this, a, made) { under(vm, this, "WeakMap.prototype.get", a) }
+    fn weak_map_set(vm, this, a, made) {
+        let m = collection(vm, this, "WeakMap.prototype.set")?;
+        if !map::holds_weakly(vm, arg(a, 0)) {
+            return vm.type_error("Invalid value used as weak map key");
+        }
+        map::set(vm, m, a[0], arg(a, 1));
+        Ok(this)
+    }
+    fn weak_map_has(vm, this, a, made) { holds(vm, this, "WeakMap.prototype.has", a) }
+    fn weak_map_delete(vm, this, a, made) { remove(vm, this, "WeakMap.prototype.delete", a) }
+    fn weak_set_add(vm, this, a, made) {
+        let m = collection(vm, this, "WeakSet.prototype.add")?;
+        if !map::holds_weakly(vm, arg(a, 0)) {
+            return vm.type_error("Invalid value used in weak set");
+        }
+        map::set(vm, m, a[0], UNDEF);
+        Ok(this)
+    }
+    fn weak_set_has(vm, this, a, made) { holds(vm, this, "WeakSet.prototype.has", a) }
+    fn weak_set_delete(vm, this, a, made) { remove(vm, this, "WeakSet.prototype.delete", a) }
+    fn map_get(vm, this, a, made) { under(vm, this, "Map.prototype.get", a) }
+    fn map_set(vm, this, a, made) { map::set(vm, collection(vm, this, "Map.prototype.set")?, arg(a, 0), arg(a, 1)); Ok(this) }
+    fn map_has(vm, this, a, made) { holds(vm, this, "Map.prototype.has", a) }
+    fn map_delete(vm, this, a, made) { remove(vm, this, "Map.prototype.delete", a) }
+    fn map_clear(vm, this, a, made) { map::clear(vm, collection(vm, this, "Map.prototype.clear")?); undefined() }
+    fn map_keys(vm, this, a, made) { go_over(vm, this, "Map.prototype.keys", 1) }
+    fn map_values(vm, this, a, made) { go_over(vm, this, "Map.prototype.values", 0) }
+    fn map_entries(vm, this, a, made) { go_over(vm, this, "Map.prototype.entries", 2 | made & !255) }
+    fn map_for_each(vm, this, a, made) { tell_all(vm, this, "Map.prototype.forEach", a) }
+    fn set_has(vm, this, a, made) { holds(vm, this, "Set.prototype.has", a) }
+    fn set_add(vm, this, a, made) { map::set(vm, collection(vm, this, "Set.prototype.add")?, arg(a, 0), UNDEF); Ok(this) }
+    fn set_delete(vm, this, a, made) { remove(vm, this, "Set.prototype.delete", a) }
+    fn set_clear(vm, this, a, made) { map::clear(vm, collection(vm, this, "Set.prototype.clear")?); undefined() }
+    fn set_values(vm, this, a, made) { go_over(vm, this, "Set.prototype.values", 0) }
+    fn set_entries(vm, this, a, made) { go_over(vm, this, "Set.prototype.entries", 2 | made & !255) }
+    fn set_for_each(vm, this, a, made) { tell_all(vm, this, "Set.prototype.forEach", a) }
 
     // ----- strings -----
-    fn string(vm, this, a, made) { string_of(if a.is_empty() { abi::BLANK } else { to_str(vm, a[0])? }) }
+    fn string(vm, this, a, made) {
+        string_of(match a {
+            [] => abi::BLANK,
+            &[v, ..] if is_symbol(vm, v) => symbol::shown(vm, v as R),
+            _ => to_str(vm, a[0])?,
+        })
+    }
+    fn symbol(vm, this, a, made) { symbol::make(vm, arg(a, 0)) }
+    fn symbol_for(vm, this, a, made) { symbol::shared(vm, arg(a, 0)) }
+    fn symbol_key_for(vm, this, a, made) { symbol::key_for(vm, arg(a, 0)) }
+    fn symbol_to_string(vm, this, a, made) {
+        if is_symbol(vm, this) { string_of(symbol::shown(vm, this as R)) } else { vm.type_error("Symbol.prototype.toString requires that 'this' be a Symbol") }
+    }
+    fn symbol_value_of(vm, this, a, made) { if is_symbol(vm, this) { Ok(this) } else { vm.type_error("Symbol.prototype.valueOf requires that 'this' be a Symbol") } }
     fn string_from_char_code(vm, this, a, made) {
         let mut o = Out::new(vm);
         for i in 0..a.len() {
@@ -1389,11 +1390,6 @@ builtins! {
         }
         string_of(s)
     }
-    fn string_locale_compare(vm, this, a, made) {
-        let s = this_text(vm, this)?;
-        let x = str_arg(vm, a, 0)?;
-        Ok(abi::int(letters::order(text::view(vm, s), text::view(vm, x))))
-    }
     fn string_match(vm, this, a, made) { regex::matches(vm, this_text(vm, this)?, arg(a, 0), made) }
     fn string_search(vm, this, a, made) { regex::search(vm, this_text(vm, this)?, arg(a, 0)) }
     fn regex(vm, this, a, made) { regex::construct(vm, a) }
@@ -1401,17 +1397,50 @@ builtins! {
     fn regex_exec(vm, this, a, made) { regex::exec(vm, this, str_arg(vm, a, 0)?, made) }
     fn regex_find(vm, this, a, made) { regex::look(vm, arg(a, 0), arg(a, 1), arg(a, 2), arg(a, 3)) }
 }
-fn boolean_value(b: bool) -> V {
+pub fn boolean_value(b: bool) -> V {
     crate::vm::boolean(b)
 }
 fn whole(v: V) -> bool {
     !is_ref(v) && crate::vm::number(v).is_finite() && num::trunc(crate::vm::number(v)) == crate::vm::number(v)
 }
-fn collection(vm: Vm, this: V) -> Res<R> {
-    if is_ref(this) && matches!(vm.kind(this as R), Kind::Map | Kind::Set) {
+/// What a method of `Map`, `Set`, `WeakMap` or `WeakSet` is called on, which has to be one of those.
+fn collection(vm: Vm, this: V, method: &str) -> Res<R> {
+    let kind = match method.split('.').next().unwrap() {
+        "Map" => Kind::Map,
+        "Set" => Kind::Set,
+        "WeakMap" => Kind::WeakMap,
+        _ => Kind::WeakSet,
+    };
+    if is_ref(this) && vm.kind(this as R) == kind {
         return Ok(this as R);
     }
-    vm.type_error("a Map or Set method was called on something else")
+    if is_ref(this) && object::native(vm, this as R).is_some_and(abi::is_base) && !object::is_text(vm, this as R) {
+        sys::unsupported("calling a method of a built-in class on an object of a class that extends it");
+    }
+    fail::not_receiver(vm, this, text::new(vm, method))
+}
+fn under(vm: Vm, this: V, method: &str, a: &[V]) -> Res<V> {
+    Ok(map::get(vm, collection(vm, this, method)?, arg(a, 0)).unwrap_or(UNDEF))
+}
+fn holds(vm: Vm, this: V, method: &str, a: &[V]) -> Res<V> {
+    Ok(boolean_value(map::get(vm, collection(vm, this, method)?, arg(a, 0)).is_some()))
+}
+fn remove(vm: Vm, this: V, method: &str, a: &[V]) -> Res<V> {
+    Ok(boolean_value(map::delete(vm, collection(vm, this, method)?, arg(a, 0))))
+}
+fn go_over(vm: Vm, this: V, method: &str, what: u32) -> Res<V> {
+    collection(vm, this, method)?;
+    string_of(map::iterate(vm, this, what, 0)?)
+}
+fn tell_all(vm: Vm, this: V, method: &str, a: &[V]) -> Res<V> {
+    collection(vm, this, method)?;
+    fail::need(vm, arg(a, 0), abi::NEED_CALLBACK)?;
+    let (keys, vals) = (map::iterate(vm, this, 1, 0)?, map::iterate(vm, this, 0, 0)?);
+    while !map::step(vm, keys)? {
+        map::step(vm, vals)?;
+        crate::call(vm, arg(a, 0), arg(a, 1), &[map::item(vm, vals), map::item(vm, keys), this])?;
+    }
+    undefined()
 }
 /// Moves elements within an array.
 fn slide(vm: Vm, a: R, from: u32, to: u32, n: u32) {

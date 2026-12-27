@@ -2,6 +2,7 @@
 //!
 //! @ref LLP 0038#4-values-and-objects — an access is one load when the property is known to be at home
 
+use super::among::Among;
 use super::calls::class_of;
 use super::tables::Name;
 use super::*;
@@ -31,8 +32,8 @@ impl<'a> Low<'a> {
     pub(super) fn way(&self, o: Obj, name: Atom) -> Way {
         let x = self.a.obj(o);
         let mine = x.props.get(&name).filter(|p| p.exists);
-        // A static method that nothing replaces.
-        if let (OKind::Class(_), Some(p)) = (x.kind, mine.filter(|p| p.always && p.get.is_none() && p.set.is_none())) {
+        // A method of the class or of its instances that nothing replaces.
+        if let (OKind::Class(_) | OKind::Proto(_), Some(p)) = (x.kind, mine.filter(|p| p.always && p.get.is_none() && p.set.is_none())) {
             if let Some(k) = constant(self.a, &p.cell.ty) {
                 return Way::Known(k);
             }
@@ -52,30 +53,48 @@ impl<'a> Low<'a> {
             };
         }
         let private = self.a.p.privates.get(&name);
+        if self.has_prototype(o, name) {
+            return Way::Other;
+        }
         if private.is_some_and(|p| p.own() || x.proto.is_none()) {
             return Way::Absent;
         }
-        if private.is_none() && x.dict || !matches!(x.kind, OKind::Literal | OKind::Instance(_) | OKind::Class(_) | OKind::Proto(_)) {
+        if private.is_none() && self.a.is_open(o, name) || !matches!(x.kind, OKind::Literal | OKind::Instance(_) | OKind::Class(_) | OKind::Proto(_)) {
             return Way::Other;
         }
         self.inherits(o, name)
     }
+    /// Is this the `prototype` that a class or a plain function has?
+    fn has_prototype(&self, o: Obj, name: Atom) -> bool {
+        matches!(self.a.obj(o).kind, OKind::Class(_) | OKind::Function(_)) && self.a.p.atoms.bytes(name) == b"prototype"
+    }
     /// What reading a property gives if the object doesn't have it itself.
     fn inherits(&self, o: Obj, name: Atom) -> Way {
-        let x = self.a.obj(o);
-        match x.proto {
-            Some(p) => {
-                let q = self.a.obj(p);
-                match q.props.get(&name).filter(|q| q.exists) {
-                    Some(m) if m.get.is_none() && m.set.is_none() => constant(self.a, &m.cell.ty).map_or(Way::Other, Way::Known),
-                    Some(_) => Way::Other,
-                    None => self.way(p, name),
-                }
-            }
-            None if x.rootless => Way::Absent,
-            None if matches!(x.kind, OKind::Class(_)) || crate::infer::inherited(&self.a.p.atoms.get(name)) => Way::Other,
-            None => Way::Absent,
+        self.inherits_past(o, name, 0)
+    }
+    /// The same, after so many steps. What stands for several objects can seem to inherit from itself.
+    fn inherits_past(&self, o: Obj, name: Atom, steps: u32) -> Way {
+        let (x, up) = (self.a.obj(o), self.a.above(o));
+        let mut out = vec![];
+        for p in up.objs {
+            let q = self.a.obj(p);
+            let private = self.a.is_private(name);
+            out.push(match q.props.get(&name).filter(|q| q.exists) {
+                _ if steps > 16 => Way::Other,
+                Some(m) if m.always && m.get.is_none() && m.set.is_none() => constant(self.a, &m.cell.ty).map_or(Way::Other, Way::Known),
+                Some(_) => Way::Other,
+                None if !private && self.a.is_open(p, name) || !matches!(q.kind, OKind::Literal | OKind::Instance(_) | OKind::Class(_) | OKind::Proto(_)) => Way::Other,
+                None => self.inherits_past(p, name, steps + 1),
+            });
         }
+        if up.ends {
+            out.push(Way::Absent);
+        }
+        if up.usual {
+            let tagged = Some(name) == self.a.p.tag && self.a.has_tag(o);
+            out.push(if matches!(x.kind, OKind::Class(_)) || tagged || crate::infer::inherited(&self.a.p.atoms.get(name)) { Way::Other } else { Way::Absent });
+        }
+        if out.windows(2).all(|w| w[0] == w[1]) { out.pop().unwrap_or(Way::Other) } else { Way::Other }
     }
     /// The shape numbers of objects as they were made, if they are consecutive.
     fn births(&self, objs: &[Obj]) -> Option<(i64, i64)> {
@@ -88,7 +107,7 @@ impl<'a> Low<'a> {
         self.ld(Mt::W, p, abi::H_SHAPE, Alias::Shape, Rep::I32)
     }
     /// The shape of any value, or 0 for a number, and whether it isn't one, if that's not certain.
-    fn any_shape(&mut self, x: V) -> (V, V, Option<V>) {
+    pub(super) fn any_shape(&mut self, x: V) -> (V, V, Option<V>) {
         let r = self.conv(x, Rep::Ref);
         let p = self.ptr(r);
         let s = self.shape_of(p);
@@ -194,8 +213,12 @@ impl<'a> Low<'a> {
         // A method that each call picks by the object's shape is never read.
         let calls = |i: &Inst| i.op == Op::Call && i.a[0] == v && i.a[1] == base && !i.a[2..].contains(&v);
         if (self.by_shape(v).is_some() || self.by_kind(v).is_some()) && self.src.insts.iter().filter(|i| calls(i)).count() == self.uses[v as usize] as usize {
-            return self.check_nullish(base, Key::Name(name), false);
+            self.check_nullish(base, Key::Name(name), false);
+            return if self.dead || self.by_shape(v).is_some() || self.at_once(v, name) { } else { self.read_method(v, base, name) };
         }
+        self.read_prop(v, base, name)
+    }
+    pub(super) fn read_prop(&mut self, v: V, base: V, name: Atom) {
         if self.is_record(base) {
             self.check_nullish(base, Key::Name(name), false);
             return if self.dead { } else { self.match_prop(v, base, name) };
@@ -207,20 +230,15 @@ impl<'a> Low<'a> {
         let is_len = self.a.p.atoms.bytes(name) == b"length";
         let arrays = !objs.is_empty() && objs.iter().all(|&o| matches!(self.a.obj(o).kind, OKind::Array | OKind::Typed(_)));
         let tables = !objs.is_empty() && objs.iter().all(|&o| matches!(self.a.obj(o).kind, OKind::Map | OKind::Set)) && self.a.p.atoms.bytes(name) == b"size";
-        let size = |o: &Obj| if let OKind::Typed(k) = self.a.obj(*o).kind { Some(abi::TYPED_SIZES[k as usize]) } else { None };
-        if self.a.p.atoms.bytes(name) == b"byteLength" && arrays && solid.only(OBJ) && objs.iter().any(|o| size(o).is_some()) {
-            let Some(size) = size(&objs[0]).filter(|&n| objs.iter().all(|o| size(o) == Some(n))) else {
-                return self.unsupported("`byteLength` of typed arrays of different kinds");
-            };
-            self.check_nullish(base, Key::Name(name), false);
-            if self.dead {
-                return;
+        if self.about_bytes(v, base, name) || self.get_last(v, base, name) {
+            return;
+        }
+        if matches!(self.src.op(base), Op::Rest(_)) && self.l.sigs[self.f as usize].counted {
+            if constant(self.a, t).is_none() {
+                let n = self.param(self.out.params.len() - 1);
+                self.set(v, n);
             }
-            let (r, c) = (self.get(base, Rep::Ref), self.l.class(objs[0]));
-            let p = self.ptr(r);
-            let n = self.ld(Mt::W, p, abi::ARR_LEN, Alias::ArrLen(c), Rep::I32);
-            let x = if size == 1 { n } else { self.aluk(Alu::Mul, n, size as i64) };
-            return self.set(v, x);
+            return;
         }
         let ways: Vec<Way> = objs.iter().map(|&o| self.way(o, name)).collect();
         let fixed = !ways.is_empty() && ways.iter().all(|w| matches!(w, Way::Home(_)));
@@ -245,19 +263,25 @@ impl<'a> Low<'a> {
             };
             return self.set(v, x);
         }
-        // Text among other things, as from `+` when one side may be missing.
-        if is_len && b.may(STR) && !solid.only(STR) && self.val[v as usize] == NONE {
-            let (is, text, rest) = (self.is_kind(base, STR), b.keep(STR), b.drop(STR));
-            let read = |s: &mut Self, t: Ty| {
-                s.with(base, t, |s| s.get_prop(v, base, name));
-                let x = if s.dead { NONE } else { s.get(v, rep) };
-                s.val[v as usize] = NONE;
-                x
-            };
-            let x = self.either(is, rep, |s| read(s, text), |s| read(s, rest));
-            return if self.dead { } else { self.set(v, x) };
+        let unread = self.val[v as usize] == NONE;
+        // Text among other things, as from `+` when one side may be missing, or an array.
+        if is_len && b.may(STR) && !solid.only(STR) && unread {
+            let ways = self.among(base, Among::Text, None).unwrap();
+            return self.read_either(v, base, name, ways);
         }
-        if let (Some((g, at)), true) = (self.accessor(objs, name, false), solid.only(OBJ)) {
+        if let Some(ways) = if is_len && unread { self.among(base, Among::Array, None) } else { None } {
+            return self.read_either(v, base, name, ways);
+        }
+        let getter = self.accessor(objs, name, false);
+        // The objects among other things have a getter that's known, or some of the objects do.
+        if getter.is_some() && !solid.only(OBJ) && !b.objs.any() && unread {
+            let ways = (self.is_kind(base, OBJ), b.keep(OBJ), b.drop(OBJ));
+            return self.read_either(v, base, name, ways);
+        }
+        if let Some(ways) = if getter.is_none() && unread { self.accessor_among(base, name, false) } else { None } {
+            return self.read_either(v, base, name, ways);
+        }
+        if let (Some((g, at)), true) = (getter, solid.only(OBJ)) {
             self.check_nullish(base, Key::Name(name), false);
             if self.dead {
                 return;
@@ -273,9 +297,16 @@ impl<'a> Low<'a> {
             if self.dead {
                 return;
             }
+            if !t.may(UNDEF) {
+                // Those that don't have it never get here.
+                let r = self.get(base, Rep::Ref);
+                let p = self.ptr(r);
+                let y = self.ld(h.slot.mt(), p, h.off, Alias::Field(name), h.slot.rep());
+                return self.set(v, y);
+            }
             let x = self.raw(base);
             let (ok, p, _) = self.at_home(x, objs, name, h, true);
-            let y = self.either(ok, rep, |s| s.ld(h.slot.mt(), p, h.off, Alias::Field(name), h.slot.rep()), |s| s.known(Known::Odd(abi::UNDEF), rep));
+            let y = self.either(ok, rep, |s| s.ld(h.slot.mt(), p, h.off, Alias::Field(name), h.slot.rep()), |s| s.missing(rep));
             return self.set(v, y);
         }
         if self.from_pattern() {
@@ -291,12 +322,12 @@ impl<'a> Low<'a> {
         let x = self.raw(base);
         let any = ways.iter().find_map(|w| if let Way::Home(h) | Way::Born(h) = w { Some(*h) } else { None });
         let n = self.atom(name);
-        let home = any.or_else(|| objs.iter().any(|&o| self.a.obj(o).dict || self.a.obj(o).kind == OKind::Json).then(|| self.l.homes.get(&name).copied()).flatten());
+        let home = any.or_else(|| objs.iter().any(|&o| self.a.is_open(o, name)).then(|| self.l.homes.get(&name).copied()).flatten());
         // Nothing that these objects have under this name may fit there.
         let home = home.filter(|h| holds(h.slot, t));
         // Do these objects give nothing when they don't have it themselves?
         let nothing = |&o: &Obj| match self.a.obj(o).kind {
-            OKind::Literal | OKind::Instance(_) | OKind::Json => self.inherits(o, name) == Way::Absent,
+            OKind::Literal | OKind::Instance(_) | OKind::Proto(_) | OKind::Json => self.inherits(o, name) == Way::Absent,
             _ => class_of(self.a.obj(o).kind).is_some(),
         };
         let nothing = t.may(UNDEF) && !b.objs.any() && objs.iter().all(nothing);
@@ -313,22 +344,18 @@ impl<'a> Low<'a> {
                 let whole = self.about(shape, abi::sh::WHOLE, Rep::I32);
                 let whole = self.cmpk(Cc::Ne, whole, 0);
                 let elsewhere = self.unless(whole, true);
-                let y = self.known(Known::Odd(abi::UNDEF), rep);
+                let y = self.missing(rep);
                 self.arm(&mut arms, y);
                 self.start(elsewhere);
-                let y = self.rt(Rt::get_prop, &[x, n]);
-                let y = self.conv(y, rep);
+                let y = self.elsewhere(base, x, n, rep);
                 self.arm(&mut arms, y);
                 self.meet(arms, rep)
             }
             Some(h) => {
                 let (ok, p, _) = self.at_home(x, objs, name, h, false);
-                self.either(ok, rep, |s| s.ld(h.slot.mt(), p, h.off, Alias::Field(name), h.slot.rep()), |s| s.rt(Rt::get_prop, &[x, n]))
+                self.either(ok, rep, |s| s.ld(h.slot.mt(), p, h.off, Alias::Field(name), h.slot.rep()), |s| s.elsewhere(base, x, n, rep))
             }
-            None => {
-                let y = self.rt(Rt::get_prop, &[x, n]);
-                self.conv(y, rep)
-            }
+            None => self.elsewhere(base, x, n, rep),
         };
         self.set(v, y);
     }
@@ -420,7 +447,8 @@ impl<'a> Low<'a> {
             return Some(NONE);
         }
         let (_, at, ok) = self.place(base, k);
-        if sure {
+        // Those that don't have a name may never be read under it.
+        if sure || never && !t.may(UNDEF) {
             return Some(self.ld(slot.mt(), at, 0, Alias::Fields, slot.rep()));
         }
         let (r, key) = (self.get(base, Rep::Ref), self.get(k, Rep::Ref));
@@ -430,7 +458,7 @@ impl<'a> Low<'a> {
             |s| s.ld(slot.mt(), at, 0, Alias::Fields, slot.rep()),
             |s| {
                 if never {
-                    return s.known(Known::Odd(abi::UNDEF), rep);
+                    return s.missing(rep);
                 }
                 let (r, key) = (s.conv(r, Rep::Loose), s.conv(key, Rep::Loose));
                 s.rt(Rt::get_elem, &[r, key])
@@ -438,12 +466,16 @@ impl<'a> Low<'a> {
         ))
     }
     fn has_getter(&self, o: Obj, name: Atom) -> bool {
-        let mut at = Some(o);
-        while let Some(x) = at {
+        let (mut all, mut i) = (vec![o], 0);
+        while let Some(&x) = all.get(i) {
+            i += 1;
             match self.a.obj(x).props.get(&name) {
                 Some(p) if p.get.is_some() || p.set.is_some() => return true,
-                Some(p) if p.exists && (x != o || p.always) => return false,
-                _ => at = self.a.obj(x).proto,
+                Some(p) if p.exists && p.always => {}
+                _ => {
+                    let more: Vec<Obj> = self.a.above(x).objs.into_iter().filter(|p| !all.contains(p)).collect();
+                    all.extend(more);
+                }
             }
         }
         false
@@ -453,12 +485,13 @@ impl<'a> Low<'a> {
         self.accessor(objs, name, set).filter(|x| x.1.is_none()).map(|x| x.0)
     }
     /// The same, and under which name each object also has it if it does.
-    fn accessor(&self, objs: &[Obj], name: Atom, set: bool) -> Option<(FnId, Option<Atom>)> {
+    pub(super) fn accessor(&self, objs: &[Obj], name: Atom, set: bool) -> Option<(FnId, Option<Atom>)> {
         let mut one = None;
         for &o in objs {
-            let mut at = Some(o);
+            let (mut at, mut steps) = (Some(o), 0);
             let f = loop {
-                let x = at?;
+                let x = at.filter(|_| steps < 32)?;
+                steps += 1;
                 match self.a.obj(x).props.get(&name) {
                     // An object's own can be there later than the object, or be replaced.
                     Some(p) if p.get.is_some() || p.set.is_some() => {
@@ -473,7 +506,10 @@ impl<'a> Low<'a> {
                         };
                     }
                     Some(p) if p.exists => return None,
-                    _ => at = self.a.obj(x).proto,
+                    _ => {
+                        let up = self.a.above(x);
+                        at = if let ([p], false) = (&up.objs[..], up.usual || up.ends) { Some(*p) } else { None };
+                    }
                 }
             };
             if one.is_some_and(|g| g != f) {
@@ -491,7 +527,7 @@ impl<'a> Low<'a> {
         let f = self.ld(h.slot.mt(), p, h.off, Alias::Field(n), h.slot.rep());
         self.conv(f, Rep::Ref)
     }
-    fn set_prop(&mut self, base: V, name: Atom, val: V, define: bool) {
+    pub(super) fn set_prop(&mut self, base: V, name: Atom, val: V, define: bool) {
         let (b, t) = (self.ty(base), self.ty(val));
         let objs = b.objs.list();
         let solid = b.drop(NULLISH);
@@ -505,6 +541,17 @@ impl<'a> Low<'a> {
                 }
                 return;
             }
+        }
+        if let Some((is, x, y)) = if define { None } else { self.accessor_among(base, name, true) } {
+            let put = |s: &mut Self, t: Ty| {
+                s.with(base, t, |s| s.set_prop(base, name, val, define));
+                NONE
+            };
+            self.either(is, Rep::None, |s| put(s, x), |s| put(s, y));
+            return;
+        }
+        if self.set_last(base, name, val) {
+            return;
         }
         let usable = |s: &Self, o: Obj| {
             let x = s.a.obj(o);
@@ -578,23 +625,26 @@ impl<'a> Low<'a> {
 
     /// Makes the object that an instruction gives, with these properties.
     pub(super) fn literal(&mut self, v: V, names: &[Atom], a: &[Arg]) {
-        let o = self.a.site(self.f, v, 0).unwrap();
+        let o = self.site(v, 0).unwrap();
         let parts: Vec<(Atom, Arg)> = names.iter().copied().zip(a.iter().copied()).collect();
         self.make(v, o, &parts);
     }
     fn make(&mut self, v: V, o: Obj, parts: &[(Atom, Arg)]) {
+        let r = self.made_with(o, parts);
+        self.set(v, r);
+    }
+    pub(super) fn made_with(&mut self, o: Obj, parts: &[(Atom, Arg)]) -> V {
         let n = self.l.shape[&o];
         if n == shape::DICT {
             let p = self.e(Op::Alloc(abi::DICT_SIZE), &[], Rep::Ptr);
             let h = self.k((n as u64 | (abi::NO_TABLE as u64) << 32) as i64, Rep::I64);
             self.st(Mt::D, p, 0, Alias::Shape, h);
             let r = self.conv(p, Rep::Ref);
-            self.set(v, r);
             for &(name, x) in parts {
                 let (n, x) = (self.atom(name), self.arg(x, Rep::Loose));
                 self.rt(Rt::def_prop, &[r, n, x]);
             }
-            return;
+            return r;
         }
         let d = &self.l.shapes[(n - shape::FIRST) as usize];
         let born = d.names.clone();
@@ -614,25 +664,32 @@ impl<'a> Low<'a> {
             self.st(h.slot.mt(), p, h.off, Alias::Field(name), x);
         }
         let r = self.conv(p, Rep::Ref);
-        self.set(v, r);
         for &(name, x) in parts {
             if !born.contains(&name) {
                 let (n, x) = (self.atom(name), self.arg(x, Rep::Loose));
-                self.rt(Rt::def_prop, &[r, n, x]);
+                self.rt(if self.a.is_private(name) { Rt::def_private } else { Rt::def_prop }, &[r, n, x]);
             }
         }
+        r
     }
     /// `x instanceof C`. For a class of the program, the shape of `x` says which prototype it has, and which ones count is
     /// known.
     pub(super) fn instance_of(&mut self, x: V, class: V) -> V {
         let (t, of) = (self.ty(x), self.ty(class));
         let which = match self.objs(class) {
-            &[o] if of.only(OBJ) && !of.objs.any() => if let OKind::Class(c) = self.a.obj(o).kind { Some(c) } else { None },
+            &[o] if of.only(OBJ) && !of.objs.any() => match self.a.obj(o).kind {
+                OKind::Class(c) => Some(c),
+                OKind::Function(f) => self.a.makers.get(&f).copied().filter(|_| self.a.p.atoms.find("prototype").and_then(|n| self.a.obj(o).props.get(&n)).is_some_and(|p| matches!(constant(self.a, &p.cell.ty), Some(Known::Proto(_))))),
+                _ => None,
+            },
             _ => None,
         };
-        let protos: Option<Vec<u32>> = which.map(|c| {
-            let can = |d: u32| t.objs.any() || self.objs(x).iter().any(|&o| self.a.obj(o).kind == OKind::Instance(d)) || !self.objs(x).iter().all(|&o| matches!(self.a.obj(o).kind, OKind::Instance(_)));
-            let is = |d: u32| self.a.find_single(OKind::Proto(d)).is_some_and(|p| d == c || self.a.instance_of(p, &[c]));
+        // Objects that say themselves what they inherit from are left to the runtime, and so is what may be one of them.
+        let inside = if t.objs.any() { self.l.shapes.iter().any(|d| d.root == Root::Inside) } else { self.objs(x).iter().any(|&o| self.l.root(self.a, o) == Root::Inside) };
+        let protos: Option<Vec<u32>> = which.filter(|_| !inside).map(|c| {
+            let can = |d: u32| t.objs.any() || self.objs(x).iter().any(|&o| self.l.root(self.a, o) == Root::Class(d));
+            let of = self.a.find_single(OKind::Proto(c));
+            let is = |d: u32| self.a.find_single(OKind::Proto(d)).is_some_and(|p| of.is_some_and(|q| self.a.chain(p).contains(&q)));
             (0..self.a.p.classes.len() as u32).filter(|&d| is(d) && can(d)).collect()
         });
         let Some(protos) = protos.filter(|p| p.len() <= 4) else {
@@ -652,7 +709,7 @@ impl<'a> Low<'a> {
         let proto = self.about(s, abi::sh::PROTO, Rep::Ref);
         let mut yes = NONE;
         for d in protos {
-            let q = self.im.object(crate::image::Fixed::Proto(d), shape::PLAIN, 16);
+            let q = self.proto_object(d);
             let is = self.cmpk(Cc::Eq, proto, q as i64);
             yes = if yes == NONE { is } else { self.e(Op::A(Alu::Or), &[yes, is], Rep::Bool) };
         }
@@ -678,7 +735,7 @@ impl<'a> Low<'a> {
         match op {
             Op::NewObj(names) => {
                 let vals: Vec<Arg> = a.iter().map(|&x| Arg::Src(x)).collect();
-                if self.l.whole.contains_key(&self.a.site(self.f, v, 0).unwrap()) {
+                if self.l.whole.contains_key(&self.site(v, 0).unwrap()) {
                     self.parts.insert(v, names.iter().copied().zip(vals).collect());
                     return;
                 }
@@ -690,7 +747,7 @@ impl<'a> Low<'a> {
                 self.parts.get_mut(&a[0]).unwrap().extend(new);
             }
             Op::Made => match self.parts.remove(&a[0]) {
-                Some(p) => self.make(v, self.a.site(self.f, a[0], 0).unwrap(), &p),
+                Some(p) => self.make(v, self.site(a[0], 0).unwrap(), &p),
                 None => self.alias(v, a[0]),
             },
             Op::GetProp(n) if self.a.is_private(*n) => self.get_private(v, a[0], *n),
@@ -707,7 +764,10 @@ impl<'a> Low<'a> {
                 }
             }
             Op::GetProp(n) => self.get_prop(v, a[0], *n),
-            Op::SetProp(n) => self.set_prop(a[0], *n, a[1], false),
+            Op::SetProp(n) => {
+                self.stay(v, a[0], a[1]);
+                self.set_prop(a[0], *n, a[1], false);
+            }
             Op::DefProp(n) => self.set_prop(a[0], *n, a[1], true),
             Op::DefMethod(n, kind, _) => {
                 let (r, n, f, setter) = (self.get(a[0], Rep::Ref), self.atom(*n), self.raw(a[1]), self.i((*kind == 2) as i64));
@@ -732,7 +792,7 @@ impl<'a> Low<'a> {
                 if self.dead {
                     return;
                 }
-                let o = self.a.site(self.f, v, 0).unwrap();
+                let o = self.site(v, 0).unwrap();
                 if self.l.whole.contains_key(&o) {
                     let p = self.copy(a[0], skip);
                     return self.make(v, o, &p);
@@ -769,7 +829,7 @@ impl<'a> Low<'a> {
                 if constant(self.a, self.ty(v)).is_some() {
                     return;
                 }
-                let o = if fixed { self.class_object(p) } else { self.im.object(crate::image::Fixed::Proto(p), shape::PLAIN, 16) };
+                let o = if fixed { self.class_object(p) } else { self.proto_object(p) };
                 let (o, n) = (self.k(o as i64, Rep::Ref), self.atom(*name));
                 let o = self.conv(o, Rep::Loose);
                 let x = self.rt(Rt::get_prop, &[o, n]);

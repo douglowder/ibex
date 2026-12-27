@@ -8,15 +8,23 @@ use oxc_ast_visit::{Visit, walk};
 impl<'a> Front<'a> {
     pub(crate) fn class(&mut self, c: &'a oxc_ast::ast::Class<'a>, name: Option<&str>) -> V {
         let pos = c.span.start;
-        let name = c.id.as_ref().map(|i| i.name.as_str()).or(name).unwrap_or("");
+        let name = self.shown(c.id.as_ref().map(|i| i.name.as_str()).or(name).unwrap_or(""), pos);
         let id = self.p.classes.len() as u32;
         let atom = self.p.atoms.str(name);
-        self.p.classes.push(ClassInfo { name: atom, ctor: 0, has_parent: c.heritage.is_some(), ctor_caps: 0, methods: vec![], born: vec![], late: vec![], fields: vec![], early: vec![], mixed: false, clean: false, once: false, statics: vec![] });
+        let native = ibex4_abi::NATIVE.iter().position(|n| *n == name).filter(|_| self.is_given(pos)).map_or(0, |i| i as u8 + 1);
+        self.p.classes.push(ClassInfo { has_parent: c.heritage.is_some(), native, ..ClassInfo::new(atom) });
         let mut args = vec![];
         if let Some(h) = &c.heritage {
-            args.push(self.expr(&h.expression));
+            args.push(match self.base(&h.expression) {
+                Some(v) => v,
+                None => self.expr(&h.expression),
+            });
         }
         self.declare_privates(c);
+        if native != 0 {
+            let held = c.body.body.iter().find_map(|e| if let ClassElement::PropertyDefinition(p) = e { Some(&p.key) } else { None });
+            self.p.classes[id as usize].held = held.and_then(|k| self.key_name(k)).unwrap();
+        }
         let ctor = c.body.body.iter().find_map(|e| match e {
             ClassElement::MethodDefinition(m) if m.kind.is_constructor() && m.value.body.is_some() => Some(m),
             _ => None,
@@ -40,26 +48,35 @@ impl<'a> Front<'a> {
         for e in &c.body.body {
             match e {
                 ClassElement::MethodDefinition(m) if !m.kind.is_constructor() && m.value.body.is_some() => {
-                    let Ok(key) = self.prop_key(&m.key, m.computed) else {
+                    let Ok(key) = self.fixed_key(&m.key, m.computed) else {
                         self.unsupported(m.span, "a computed method name");
                         continue;
                     };
-                    let label = self.p.atoms.get(key);
+                    let label = self.p.atoms.label(key);
                     let g = &m.value;
                     let steps = Steps::of(g.generator, g.r#async);
                     let scope = g.scope_id.get().unwrap().index() as u32;
+                    let native = self.whole_name(name, m, &label);
                     let (f, caps) = self.function(label, FnKind::Method, steps, scope, Some(&g.params), Body::Block(&g.body.as_ref().unwrap().statements), None, Some((id, m.r#static)), &[], g.span);
+                    self.p.fns[f as usize].native = native;
                     let kind = match m.kind {
                         MethodDefinitionKind::Get => 1,
                         MethodDefinitionKind::Set => 2,
                         _ => 0,
                     };
+                    if kind == 0 && !m.r#static && !g.generator && !g.r#async {
+                        let birth = self.birth_by_method(g);
+                        self.p.births.insert(f, birth.into());
+                    }
                     self.p.classes[id as usize].methods.push(Method { name: key, kind, is_static: m.r#static, f, caps: caps.len() as u16 });
                     args.extend(caps);
                 }
                 ClassElement::PropertyDefinition(p) if p.r#static && !p.declare => {
-                    let key = self.prop_key(&p.key, p.computed);
+                    let key = self.fixed_key(&p.key, p.computed);
                     keys.push(key);
+                }
+                ClassElement::PropertyDefinition(p) if p.computed && self.symbol_named(p.key.to_expression()).is_some() => {
+                    let _ = self.fixed_key(&p.key, true);
                 }
                 // The constructor finds the name each time, so it has to be the same one.
                 ClassElement::PropertyDefinition(p) if p.computed && self.key_name(&p.key).is_none() => {
@@ -74,7 +91,9 @@ impl<'a> Front<'a> {
                 _ => {}
             }
         }
-        self.born(id, ctor.map(|m| &**m), &c.body.body);
+        let code = ctor.map(|m| (&*m.value.params, &m.value.body.as_ref().unwrap().statements[..]));
+        let (birth, fields) = self.birth(code, &c.body.body);
+        (self.p.classes[id as usize].birth, self.p.classes[id as usize].fields) = (birth.into(), fields);
         let (statics, seen) = self.born_statics(c);
         self.p.classes[id as usize].statics = statics;
         let class = self.emit(Op::Class(id), &args, pos);
@@ -108,15 +127,15 @@ impl<'a> Front<'a> {
     pub(crate) fn private(&mut self, i: &PrivateIdentifier<'a>) -> Atom {
         self.name_of(true, &i.name)
     }
-    fn name_of(&mut self, private: bool, name: &str) -> Atom {
+    pub(super) fn name_of(&mut self, private: bool, name: &str) -> Atom {
         // The parser has made sure that a class around this declares it.
         if private { self.privates.iter().rev().find_map(|p| p.get(name).copied()).unwrap() } else { self.p.atoms.str(name) }
     }
     /// The name a class gives something, if it isn't computed.
-    fn key_name(&mut self, k: &PropertyKey<'a>) -> Option<Atom> {
+    pub(super) fn key_name(&mut self, k: &PropertyKey<'a>) -> Option<Atom> {
         match k {
             PropertyKey::PrivateIdentifier(i) => Some(self.private(i)),
-            k => k.static_name().map(|n| self.p.atoms.str(&n.display().to_string())).or_else(|| self.symbol_key(k.as_expression()?)),
+            k => k.static_name().map(|n| self.p.atoms.str(&n.display().to_string())).or_else(|| self.symbol_named(k.as_expression()?)),
         }
     }
     /// Evaluates a class's static fields and blocks, in the order they're written. If one of them has a use for the class
@@ -180,12 +199,12 @@ impl<'a> Front<'a> {
             open |= look.leaks;
             for (private, n) in look.reads {
                 let a = self.name_of(private, &n);
-                open |= !names.contains(&a) || self.is_special(a);
+                open |= !names.contains(&a) || self.has_accessor(a);
             }
             let Some(key) = key else { continue };
             // From the first one that may be missing when somebody looks, the runtime adds them.
             match self.key_name(key) {
-                Some(a) if !open && !self.is_special(a) && !self.p.classes.last().unwrap().methods.iter().any(|m| m.is_static && m.name == a) => names.push(a),
+                Some(a) if !open && !self.has_accessor(a) && !self.p.classes.last().unwrap().methods.iter().any(|m| m.is_static && m.name == a) => names.push(a),
                 _ => open = true,
             }
         }
@@ -196,13 +215,16 @@ impl<'a> Front<'a> {
         for e in body {
             let ClassElement::PropertyDefinition(p) = e else { continue };
             if !p.r#static && !p.declare {
-                let key = self.prop_key(&p.key, p.computed);
+                let key = match self.key_name(&p.key) {
+                    Some(a) => Ok(a),
+                    None => self.prop_key(&p.key, p.computed),
+                };
                 self.define_field(p, key);
             }
         }
     }
     fn define_field(&mut self, p: &'a PropertyDefinition<'a>, key: Result<Atom, V>) {
-        let name = key.ok().map(|a| self.p.atoms.get(a));
+        let name = key.ok().map(|a| self.p.atoms.label(a));
         self.cx.in_field = true;
         let v = match &p.value {
             Some(e) => self.named(e, name.as_deref()),
@@ -243,160 +265,28 @@ impl<'a> Front<'a> {
         v
     }
 
-    /// Which properties every new object has before anything but its constructor can see it.
-    fn born(&mut self, id: u32, ctor: Option<&MethodDefinition<'a>>, body: &'a [ClassElement<'a>]) {
-        // Properties of every object, those among them that come after some that only some have, and what is read before
-        // this class gives it a value.
-        let (mut names, mut late, mut early): (Vec<Atom>, Vec<Atom>, Vec<Atom>) = (vec![], vec![], vec![]);
-        let (mut mixed, mut fields) = (false, vec![]);
-        // Adds a property, after everything that is read before it. An accessor's code sees the object.
-        let mut add = |l: &mut Self, name: Option<Atom>, mixed: &mut bool, look: &dyn Fn(&mut FindReads)| {
-            let mut reads = FindReads(vec![], false);
-            look(&mut reads);
-            // What was removed may come back, in another place.
-            *mixed |= reads.1;
-            for (private, n) in reads.0 {
-                let a = l.name_of(private, &n);
-                if l.is_special(a) {
-                    return false;
-                }
-                if !names.contains(&a) {
-                    early.push(a);
-                }
-            }
-            let Some(a) = name else { return true };
-            if l.is_special(a) {
-                return false;
-            }
-            if early.contains(&a) {
-                *mixed = true;
-            } else if !names.contains(&a) {
-                names.push(a);
-                if *mixed {
-                    late.push(a);
-                }
-            }
-            true
-        };
-        let clean = (|| {
-            for e in body {
-                let ClassElement::PropertyDefinition(p) = e else { continue };
-                if p.r#static || p.declare {
-                    continue;
-                }
-                let Some(a) = self.key_name(&p.key) else { return false };
-                fields.push(a);
-                if let Some(v) = &p.value {
-                    if mentions_this_expr(v) {
-                        return false;
-                    }
-                    mixed |= assigns(|f| f.visit_expression(v));
-                }
-                let look = |f: &mut FindReads| p.value.iter().for_each(|v| f.visit_expression(v));
-                if !add(self, Some(a), &mut mixed, &look) {
-                    return false;
-                }
-            }
-            let Some(m) = ctor else { return true };
-            for v in m.value.params.items.iter().filter_map(|p| p.initializer.as_ref()) {
-                if mentions_this_expr(v) || !add(self, None, &mut mixed, &|f| f.visit_expression(v)) {
-                    return false;
-                }
-            }
-            for s in m.value.body.iter().flat_map(|b| &b.statements) {
-                let e = match s {
-                    Statement::ExpressionStatement(e) => &e.expression,
-                    s if !mentions_this(s) => {
-                        mixed |= assigns(|f| f.visit_statement(s));
-                        if !add(self, None, &mut mixed, &|f| f.visit_statement(s)) {
-                            return false;
-                        }
-                        continue;
-                    }
-                    _ => return false,
-                };
-                let ok = match e {
-                    Expression::AssignmentExpression(a) if a.operator.is_assign() => {
-                        let own = match &a.left {
-                            AssignmentTarget::StaticMemberExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => Some((false, &m.property.name)),
-                            AssignmentTarget::PrivateFieldExpression(m) if matches!(m.object, Expression::ThisExpression(_)) => Some((true, &m.field.name)),
-                            _ => None,
-                        };
-                        if if own.is_some() { mentions_this_expr(&a.right) } else { mentions_this_expr(e) } {
-                            return false;
-                        }
-                        mixed |= assigns(|f| f.visit_expression(if own.is_some() { &a.right } else { e }));
-                        match own {
-                            Some((private, n)) => {
-                                let n = self.name_of(private, n);
-                                add(self, Some(n), &mut mixed, &|f| f.visit_expression(&a.right))
-                            }
-                            None => add(self, None, &mut mixed, &|f| f.visit_expression(e)),
-                        }
-                    }
-                    Expression::CallExpression(c) if matches!(c.callee, Expression::Super(_)) && !c.arguments.iter().any(|a| a.as_expression().is_none_or(mentions_this_expr)) => true,
-                    e if mentions_this_expr(e) => return false,
-                    e => {
-                        mixed |= assigns(|f| f.visit_expression(e));
-                        add(self, None, &mut mixed, &|f| f.visit_expression(e))
-                    }
-                };
-                if !ok {
-                    return false;
-                }
-            }
-            true
-        })();
-        let c = &mut self.p.classes[id as usize];
-        fields.retain(|n| names.contains(n));
-        (c.born, c.fields, c.late, c.early, c.mixed, c.clean) = (names, fields, late, early, mixed, clean);
+    /// What a plain function that uses `this` would be as a class.
+    pub(super) fn maker(&mut self, id: FnId, f: &'a Function<'a>) {
+        let name = self.p.fns[id as usize].name.clone();
+        let mut info = ClassInfo { ctor: id, plain: true, ..ClassInfo::new(self.p.atoms.str(&name)) };
+        let own = f.id.as_ref().map(|i| i.symbol_id());
+        // `if (!(this instanceof F)) return new F(...)` does nothing for an object that `new F` made.
+        let all = f.body.as_ref().map_or(&[][..], |b| &b.statements);
+        let skip = all.iter().take_while(|s| self.asks_new(s, own)).count();
+        info.birth = self.birth(Some((&f.params, &all[skip..])), &[]).0.into();
+        self.p.makers.insert(id, info);
     }
-}
-
-/// Does this assign to a property of `this`?
-fn assigns<'a>(visit: impl FnOnce(&mut FindAssigned)) -> bool {
-    let mut f = FindAssigned(false);
-    visit(&mut f);
-    f.0
-}
-struct FindAssigned(bool);
-impl<'a> Visit<'a> for FindAssigned {
-    fn visit_simple_assignment_target(&mut self, t: &SimpleAssignmentTarget<'a>) {
-        self.0 |= matches!(t, SimpleAssignmentTarget::StaticMemberExpression(m) if matches!(m.object, Expression::ThisExpression(_)));
-        walk::walk_simple_assignment_target(self, t);
-    }
-}
-
-/// The properties of `this` that something may read, each with whether its name is private, and whether it may remove any.
-struct FindReads(Vec<(bool, String)>, bool);
-impl<'a> Visit<'a> for FindReads {
-    fn visit_unary_expression(&mut self, u: &UnaryExpression<'a>) {
-        self.1 |= u.operator.is_delete();
-        walk::walk_unary_expression(self, u);
-    }
-    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
-        if let Expression::ThisExpression(_) = m.object {
-            self.0.push((false, m.property.name.to_string()));
-        }
-        walk::walk_static_member_expression(self, m);
-    }
-    fn visit_private_field_expression(&mut self, m: &PrivateFieldExpression<'a>) {
-        if let Expression::ThisExpression(_) = m.object {
-            self.0.push((true, m.field.name.to_string()));
-        }
-        walk::walk_private_field_expression(self, m);
-    }
-    fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
-        match &a.left {
-            AssignmentTarget::StaticMemberExpression(m) if a.operator.is_assign() && matches!(m.object, Expression::ThisExpression(_)) => self.visit_expression(&a.right),
-            AssignmentTarget::PrivateFieldExpression(m) if a.operator.is_assign() && matches!(m.object, Expression::ThisExpression(_)) => self.visit_expression(&a.right),
-            _ => walk::walk_assignment_expression(self, a),
-        }
+    fn asks_new(&self, s: &Statement<'a>, own: Option<SymbolId>) -> bool {
+        let Statement::IfStatement(i) = s else { return false };
+        let Expression::UnaryExpression(u) = i.test.get_inner_expression() else { return false };
+        let Expression::BinaryExpression(b) = u.argument.get_inner_expression() else { return false };
+        let itself = matches!(b.right.get_inner_expression(), Expression::Identifier(i) if own.is_some() && self.scoping.get_reference(i.reference_id()).symbol_id() == own);
+        u.operator.is_not() && b.operator.is_instance_of() && itself && matches!(b.left, Expression::ThisExpression(_)) && i.alternate.is_none()
     }
 }
 
 /// What a call calls a method of.
-fn called_on<'b, 'a>(c: &'b CallExpression<'a>) -> Option<&'b Expression<'a>> {
+pub(super) fn called_on<'b, 'a>(c: &'b CallExpression<'a>) -> Option<&'b Expression<'a>> {
     match c.callee.get_inner_expression() {
         Expression::StaticMemberExpression(m) => Some(&m.object),
         Expression::PrivateFieldExpression(m) => Some(&m.object),
@@ -471,44 +361,4 @@ impl<'a> Visit<'a> for FindClass<'_> {
         self.leaks |= u.operator.is_delete();
         walk::walk_unary_expression(self, u);
     }
-}
-
-/// Does this mention `this` in a way that could let something else see the object? Reading one of its own
-/// properties can't.
-struct FindThis(bool);
-impl<'a> Visit<'a> for FindThis {
-    fn visit_this_expression(&mut self, _: &ThisExpression) {
-        self.0 = true;
-    }
-    fn visit_super(&mut self, _: &Super) {
-        self.0 = true;
-    }
-    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
-        if !matches!(m.object, Expression::ThisExpression(_)) {
-            walk::walk_static_member_expression(self, m);
-        }
-    }
-    fn visit_private_field_expression(&mut self, m: &PrivateFieldExpression<'a>) {
-        if !matches!(m.object, Expression::ThisExpression(_)) {
-            walk::walk_private_field_expression(self, m);
-        }
-    }
-    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
-        // A method call passes the object along.
-        self.0 |= called_on(c).is_some_and(|o| matches!(o, Expression::ThisExpression(_)));
-        walk::walk_call_expression(self, c);
-    }
-    fn visit_return_statement(&mut self, _: &ReturnStatement<'a>) {
-        self.0 = true;
-    }
-}
-fn mentions_this(s: &Statement) -> bool {
-    let mut f = FindThis(false);
-    f.visit_statement(s);
-    f.0
-}
-fn mentions_this_expr(e: &Expression) -> bool {
-    let mut f = FindThis(false);
-    f.visit_expression(e);
-    f.0
 }

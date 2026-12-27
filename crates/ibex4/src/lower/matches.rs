@@ -1,8 +1,8 @@
 //! Matches that are kept as positions (`crate::records`): a piece of storage with the text first, and then where each
 //! group starts and ends, as two 32-bit numbers. A group that isn't there starts at -1.
 
+use super::objects::Key;
 use super::*;
-use crate::builtins::Bi;
 use crate::ir::*;
 use crate::layout::constant;
 use crate::ty::*;
@@ -16,7 +16,7 @@ impl Low<'_> {
     }
     /// Calls `exec`, or `match` with a pattern that isn't global, if its result is kept this way.
     pub(super) fn matched(&mut self, v: V, re: V, s: V) -> bool {
-        let Some(&n) = self.a.site(self.f, v, 0).and_then(|o| self.l.records.all.get(&o)) else { return false };
+        let Some(&n) = self.site(v, 0).and_then(|o| self.l.records.all.get(&o)) else { return false };
         let (r, s) = (self.get(re, Rep::Ref), self.get(s, Rep::Ref));
         let s = self.flat(s);
         let ok = self.look(re, r, s, n);
@@ -40,11 +40,29 @@ impl Low<'_> {
         true
     }
     /// The machine code for a regular expression, if it can only be a certain one that has any and as many groups.
-    fn native(&self, re: V, groups: u32) -> Option<(FnId, Flags)> {
+    fn native(&self, re: V, groups: u32) -> Option<([Option<FnId>; 2], Flags)> {
         let t = self.ty(re);
         let &[o] = t.objs.list() else { return None };
         let (source, flags) = self.a.known_pattern(o).filter(|_| t.only(OBJ) && !t.objs.any())?;
-        self.im.patterns.iter().find(|p| p.source == source && p.flags == flags && p.groups >= groups as usize).map(|p| (p.f, flags))
+        self.im.patterns.iter().find(|p| p.source == source && p.flags == flags && p.groups >= groups as usize).map(|p| ([Some(p.f), p.wide], flags))
+    }
+    /// Uses the machine code for the kind of string it is, if `ok`.
+    fn by_width(&mut self, shape: V, ok: Option<V>, code: [Option<FnId>; 2], fast: impl Fn(&mut Self, FnId) -> V, slow: impl FnOnce(&mut Self) -> V) -> V {
+        let test = |l: &mut Self, s: u32| {
+            let x = l.cmpk(Cc::Eq, shape, s as i64);
+            ok.map_or(x, |y| l.alu(Alu::And, x, y))
+        };
+        let one = test(self, shape::STR1);
+        self.either(
+            one,
+            Rep::Bool,
+            |l| fast(l, code[0].unwrap()),
+            |l| {
+                let Some(g) = code[1] else { return slow(l) };
+                let two = test(l, shape::STR2);
+                l.either(two, Rep::Bool, |l| fast(l, g), slow)
+            },
+        )
     }
     /// Is there a match in a string, which isn't a rope if `n` isn't 0? Leaves where its first `n` groups are in the
     /// list of arguments.
@@ -60,33 +78,25 @@ impl Low<'_> {
         let s = self.flat(s);
         let (p, q) = (self.ptr(s), self.ptr(r));
         let shape = self.ld(Mt::W, p, abi::H_SHAPE, Alias::Frozen, Rep::I32);
-        let one = self.cmpk(Cc::Eq, shape, shape::STR1 as i64);
         let last = self.ld(Mt::D, q, abi::REGEX_LAST, Alias::Last, Rep::Loose);
         if !flags.global && !flags.sticky {
             // `lastIndex` plays no part unless it's something strange. Nothing can change that of an object in the image.
-            let mut ok = one;
-            if self.out.int(r).is_none() {
-                let plain = self.cmpk(Cc::Eq, last, abi::int(0) as i64);
-                ok = self.alu(Alu::And, one, plain);
-            }
-            return self.either(
-                ok,
-                Rep::Bool,
-                |l| {
-                    let from = l.i(0);
-                    l.e(Op::CallFn(g), &[s, from], Rep::Bool)
-                },
-                |l| slow(l, s),
-            );
+            let ok = self.out.int(r).is_none().then(|| self.cmpk(Cc::Eq, last, abi::int(0) as i64));
+            let fast = |l: &mut Self, g| {
+                let from = l.i(0);
+                l.e(Op::CallFn(g), &[s, from], Rep::Bool)
+            };
+            return self.by_width(shape, ok, g, fast, |l| slow(l, s));
         }
         let (int, from) = (self.e(Op::Tag(Tag::Int), &[last], Rep::Bool), self.cv(Conv::Low, last, Rep::I32));
         let len = self.ld(Mt::W, p, abi::STR_LEN, Alias::Frozen, Rep::I32);
         let inside = self.cmp(Cc::Ls, from, len);
-        let ok = [int, inside].into_iter().fold(one, |x, y| self.alu(Alu::And, x, y));
-        self.either(
-            ok,
-            Rep::Bool,
-            |l| {
+        let ok = self.alu(Alu::And, int, inside);
+        self.by_width(
+            shape,
+            Some(ok),
+            g,
+            |l, g| {
                 let yes = l.e(Op::CallFn(g), &[s, from], Rep::Bool);
                 let (vm, zero) = (l.vm(), l.k(0, Rep::I64));
                 let all = l.ld(Mt::D, vm, abi::vm::ARGS, Alias::Vm, Rep::I64);
@@ -99,6 +109,51 @@ impl Low<'_> {
             |l| slow(l, s),
         )
     }
+    /// Is this where regular expressions go on? Each has it at the same place.
+    fn is_last(&self, base: V, name: Atom) -> bool {
+        let t = self.ty(base).drop(NULLISH);
+        self.a.p.atoms.bytes(name) == b"lastIndex" && !t.objs.any() && !t.objs.list().is_empty() && self.a.only_regexes(&t)
+    }
+    pub(super) fn get_last(&mut self, v: V, base: V, name: Atom) -> bool {
+        if !self.is_last(base, name) || constant(self.a, self.ty(v)).is_some() {
+            return false;
+        }
+        self.check_nullish(base, Key::Name(name), false);
+        if !self.dead {
+            let r = self.get(base, Rep::Ref);
+            let p = self.ptr(r);
+            let x = self.ld(Mt::D, p, abi::REGEX_LAST, Alias::Last, Rep::Loose);
+            let x = self.conv(x, rep_of(self.ty(v)));
+            self.set(v, x);
+        }
+        true
+    }
+    pub(super) fn set_last(&mut self, base: V, name: Atom, val: V) -> bool {
+        if !self.is_last(base, name) || self.objs(base).iter().any(|&o| self.a.obj(o).frozen) {
+            return false;
+        }
+        self.check_nullish(base, Key::Name(name), true);
+        if self.dead {
+            return true;
+        }
+        let (r, x, t) = (self.get(base, Rep::Ref), self.raw(val), self.ty(val));
+        let y = self.conv(x, Rep::Loose);
+        // Matching is quicker from an integer. Minus zero isn't one.
+        let y = if self.out.rep(x) == Rep::F64 {
+            let i = self.cv(Conv::JsI32, x, Rep::I32);
+            let back = self.cv(Conv::I2F, i, Rep::F64);
+            let (back, bits) = (self.cv(Conv::F2Bits, back, Rep::I64), self.cv(Conv::F2Bits, x, Rep::I64));
+            let same = self.cmp(Cc::Eq, back, bits);
+            let i = self.conv(i, Rep::Loose);
+            self.sel(same, i, y)
+        } else {
+            y
+        };
+        let p = self.ptr(r);
+        self.st(Mt::D, p, abi::REGEX_LAST, Alias::Last, y);
+        self.barrier(p, 0, t);
+        true
+    }
     /// Looks for a match from a position in a text on, for the library. The position is known to be in the text.
     pub(super) fn find_next(&mut self, b: Bi, a: &[V]) -> V {
         let (Some(Known::Num(n)), t) = (constant(self.a, self.ty(a[3])), self.ty(a[2])) else { unreachable!() };
@@ -110,8 +165,7 @@ impl Low<'_> {
         let (s, at) = (self.flat_str(a[1]), self.get(a[2], Rep::I32));
         let p = self.ptr(s);
         let shape = self.ld(Mt::W, p, abi::H_SHAPE, Alias::Frozen, Rep::I32);
-        let one = self.cmpk(Cc::Eq, shape, shape::STR1 as i64);
-        self.either(one, Rep::Bool, |l| l.e(Op::CallFn(g), &[s, at], Rep::Bool), slow)
+        self.by_width(shape, None, g, |l, g| l.e(Op::CallFn(g), &[s, at], Rep::Bool), slow)
     }
     /// Where a group of that match starts or ends.
     pub(super) fn found(&mut self, end: bool, a: &[V]) -> V {
@@ -145,7 +199,7 @@ impl Low<'_> {
             return self.slice(s, from, to);
         }
         let there = self.cmpk(Cc::Ge, from, 0);
-        self.either(there, rep, |l| l.slice(s, from, to), |l| l.known(Known::Odd(abi::UNDEF), rep))
+        self.either(there, rep, |l| l.slice(s, from, to), |l| l.missing(rep))
     }
     pub(super) fn match_prop(&mut self, v: V, base: V, name: Atom) {
         if let Some(i) = self.l.records.position(self.objs(base), name) {

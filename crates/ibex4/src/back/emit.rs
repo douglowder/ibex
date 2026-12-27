@@ -711,6 +711,14 @@ impl<'a> Emit<'a> {
                     Conv::Sext => self.a.sxtw(d, x),
                     Conv::Clz => self.a.clz(d, x),
                     Conv::Rev => self.a.rev(d, x),
+                    Conv::Half2F => {
+                        self.a.conv(FMOV_SW, FT, x);
+                        self.a.conv(FCVT_DS, d, FT);
+                    }
+                    Conv::F2Half => {
+                        self.a.conv(FCVT_SD, FT, x);
+                        self.a.conv(FMOV_WS, d, FT);
+                    }
                     _ => {
                         let op = match c {
                             Conv::I2F => SCVTF_W,
@@ -746,9 +754,14 @@ impl<'a> Emit<'a> {
                 let c = self.compare(c, r, a[0], Ok(a[1]));
                 self.select(d, i.rep, a[2], a[3], c);
             }
-            Op::SelCmpK(c, r, k) => {
+            Op::SelCmpK(c, r, k, inc) => {
                 let c = self.compare(c, r, a[0], Err(k));
-                self.select(d, i.rep, a[1], a[2], c);
+                if inc {
+                    let (x, y) = (self.r(a[1]), self.r(a[2]));
+                    self.a.csinc(i.rep.wide(), d, x, y, c);
+                } else {
+                    self.select(d, i.rep, a[1], a[2], c);
+                }
             }
             Op::SelTag(t) => {
                 let c = self.tag(t, a[0]);

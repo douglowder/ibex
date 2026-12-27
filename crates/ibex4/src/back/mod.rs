@@ -14,7 +14,7 @@ use crate::builtins::{Bi, NAMES};
 use crate::image::{Fixed, Image};
 use crate::infer::{Infer, OKind};
 use crate::ir::*;
-use crate::layout::Layout;
+use crate::layout::{Layout, Root};
 use crate::rtsig::Rt;
 use crate::ty::Set;
 use asm::*;
@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Assigns registers and writes code. The result is in the order given.
-fn generate(fns: Vec<Func>, long: bool) -> Vec<Code> {
+fn generate(fns: Vec<Func>, long: bool, testbit: bool, csinc: bool) -> Vec<Code> {
     let n = fns.len();
     let work: Vec<Mutex<Option<Func>>> = fns.into_iter().map(|f| Mutex::new(Some(f))).collect();
     let done: Vec<Mutex<Option<Code>>> = (0..n).map(|_| Mutex::new(None)).collect();
@@ -39,7 +39,7 @@ fn generate(fns: Vec<Func>, long: bool) -> Vec<Code> {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = work.get(i) else { return };
                     let mut f = f.lock().unwrap().take().unwrap();
-                    prep::prep(&mut f);
+                    prep::prep(&mut f, testbit, csinc);
                     let frame = alloc::allocate(&mut f);
                     if cfg!(debug_assertions) {
                         alloc::check(&f, &frame);
@@ -121,7 +121,7 @@ fn assemble(code: Vec<Code>, number: &[FnId]) -> (Out, FxHashMap<FnId, u32>) {
 }
 
 /// Compiles the program's functions and returns an object file.
-pub fn build(a: &Infer, l: &Layout, im: &mut Image, fns: Vec<Option<Func>>, long: bool) -> Vec<u8> {
+pub fn build(a: &Infer, l: &Layout, im: &mut Image, fns: Vec<Option<Func>>, opt: &crate::opt::Opt) -> Vec<u8> {
     let n = fns.len() as u32;
     // Functions the runtime calls get a second entry, numbered after all the others.
     let mut list: Vec<(FnId, Func)> = vec![];
@@ -134,21 +134,35 @@ pub fn build(a: &Infer, l: &Layout, im: &mut Image, fns: Vec<Option<Func>>, long
     }
     list.sort_by_key(|x| x.0);
     let number: Vec<FnId> = list.iter().map(|x| x.0).collect();
-    let code = generate(list.into_iter().map(|x| x.1).collect(), long);
+    let code = generate(list.into_iter().map(|x| x.1).collect(), !opt.on("reach"), opt.on("testbit"), opt.on("csinc"));
     let (out, at) = assemble(code, &number);
     let calls: Vec<u32> = (0..n).map(|f| at.get(&(n + f)).copied().unwrap_or(abi::NO_CODE)).collect();
-    let patterns: Vec<(u32, u32, u32)> = im.patterns.iter().map(|p| (p.source, p.flags.bits(), at[&p.f])).collect();
-    let patterns = patterns.into_iter().flat_map(|(s, f, at)| [im.atom(&a.p.atoms, l, s), f, at]).collect();
-    tables(a, l, im, out, calls, patterns, at[&0])
+    let code = |s, f| im.patterns.iter().find(|p| (p.source, p.flags) == (s, f)).map_or([abi::NO_CODE; 2], |p| [at[&p.f], p.wide.map_or(abi::NO_CODE, |f| at[&f])]);
+    let patterns: Vec<_> = a.known_patterns().into_iter().map(|(s, f)| (s, f.bits(), code(s, f), a.p.spelled(s, f))).collect();
+    let mut told = vec![];
+    for (s, f, [one, two], long) in patterns.into_iter().filter(|p| p.2[0] != abi::NO_CODE || p.3 != p.0) {
+        let other = if long == s { 0 } else { im.atom(&a.p.atoms, l, long) };
+        told.extend([im.atom(&a.p.atoms, l, s), f, one, two, other]);
+    }
+    let patterns = told;
+    let mut syms: Vec<(u32, String)> = vec![];
+    if std::env::var_os("IBEX4_SYMS").is_some() {
+        syms = at.iter().map(|(&f, &x)| (x, format!("JS_{}{}_{}", if f >= n { "w_" } else { "" }, f % n, a.p.fns.get((f % n) as usize).map_or("pattern".to_string(), |g| g.name.to_string())))).collect();
+        syms.sort();
+    }
+    tables(a, l, im, out, calls, patterns, at[&0], syms)
 }
 
 fn bytes(words: impl IntoIterator<Item = u32>) -> Vec<u8> {
     words.into_iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-/// By class: the names of methods that the program may ask its instances for without calling them.
-fn asked(a: &Infer) -> FxHashMap<u32, Set> {
-    let mut out: FxHashMap<u32, Set> = Default::default();
+/// By class: the names of methods that the program may ask its instances for without calling them, texts and symbols.
+fn asked(a: &Infer) -> FxHashMap<u32, [Set; 2]> {
+    let mut out: FxHashMap<u32, [Set; 2]> = Default::default();
+    let mut above: FxHashMap<u32, Vec<u32>> = Default::default();
+    // The classes whose prototypes a search in an object can get to.
+    let find = |o: u32| -> Vec<u32> { a.chain(o).into_iter().filter_map(|p| if let OKind::Proto(c) = a.obj(p).kind { Some(c) } else { None }).collect() };
     for (i, x) in a.fns.iter().enumerate().filter(|(_, x)| x.reached) {
         for g in &a.p.fns[i].insts {
             let (o, k) = match g.op {
@@ -156,25 +170,29 @@ fn asked(a: &Infer) -> FxHashMap<u32, Set> {
                 Op::GetElem => (g.a[0], g.a[1]),
                 _ => continue,
             };
-            let (o, k) = (&x.vals[o as usize], &x.vals[k as usize].strs);
-            let mut classes: Vec<u32> = if o.objs.any() { (0..a.p.classes.len() as u32).collect() } else { o.objs.list().iter().filter_map(|&o| if let OKind::Instance(c) = a.obj(o).kind { Some(c) } else { None }).collect() };
-            while let Some(c) = classes.pop() {
-                let old = out.entry(c).or_insert_with(Set::none);
-                *old = old.join(k, usize::MAX);
-                classes.extend(a.parents[c as usize].ty.objs.list().iter().filter_map(|&p| if let OKind::Class(p) = a.obj(p).kind { Some(p) } else { None }));
+            let (o, k) = (&x.vals[o as usize], &x.vals[k as usize]);
+            let mut classes: Vec<u32> = if o.objs.any() { (0..a.p.classes.len() as u32).collect() } else { o.objs.list().iter().flat_map(|&o| above.entry(o).or_insert_with(|| find(o)).clone()).collect() };
+            classes.sort();
+            classes.dedup();
+            for c in classes {
+                let old = out.entry(c).or_insert_with(|| [Set::none(), Set::none()]);
+                *old = [old[0].join(&k.strs, usize::MAX), old[1].join(&k.syms, usize::MAX)];
             }
         }
     }
     out
 }
 
-fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patterns: Vec<u32>, main: u32) -> Vec<u8> {
+fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patterns: Vec<u32>, main: u32, syms: Vec<(u32, String)>) -> Vec<u8> {
     // Classes' prototypes and methods, for objects that the runtime looks into.
     let mut methods: Vec<u32> = vec![];
     let mut nmethods = 0;
     let mut protos: FxHashMap<u32, u32> = Default::default();
-    // Those of classes that something is an instance of, itself or through a class based on them.
-    let mut held: Vec<u32> = (0..a.p.classes.len() as u32).filter(|&c| a.find_single(OKind::Instance(c)).is_some()).collect();
+    // Those of classes that something is an instance of, itself or through a class based on them, and those that the
+    // program holds. A plain function that there can be several of gets one when something asks for it.
+    let named: Vec<u32> = im.objects().filter_map(|x| if let Fixed::Proto(c) = x.0 { Some(c) } else { None }).collect();
+    let single = |c: u32| !a.p.classes[c as usize].plain || a.is_static(a.p.classes[c as usize].ctor);
+    let mut held: Vec<u32> = (0..a.p.classes.len() as u32).filter(|&c| single(c) && (a.find_single(OKind::Instance(c)).is_some() || a.valued.contains(&c) || named.contains(&c))).collect();
     let mut i = 0;
     while let Some(&c) = held.get(i) {
         i += 1;
@@ -197,15 +215,18 @@ fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patt
         let parent = a.parents[c as usize].ty.objs.list().first().map(|&o| a.obj(o).kind);
         let above = if let Some(OKind::Class(q)) = parent { protos.get(&q).copied().unwrap_or(0) } else { 0 };
         let name = im.atom(&a.p.atoms, l, a.p.classes[c as usize].name);
-        methods.extend([p, above, name, 3]);
+        let native = a.p.classes[c as usize].native as u32;
+        let error = a.error_of(c).filter(|_| above == 0).map_or(0, |k| k as u32 + 1);
+        methods.extend([p, above, name, 3 | if native != 0 { (native | abi::NATIVE_ABOVE) << abi::NATIVE_SHIFT } else { 0 } | error << abi::ERROR_SHIFT]);
         nmethods += 1;
     }
     for &(c, p) in &order {
         // The runtime only looks for private ones where the program's code can't be sure to find them. An assignment
         // finds a getter that nothing reads, and messages depend on whether there's a `toString`.
+        let sought = |n: Atom| a.valued.contains(&c) || asked.get(&c).is_some_and(|x| x[a.is_symbol(n) as usize].has(n));
         let wanted = |m: &&crate::front::Method| {
             let named = im.mentions(m.name);
-            if a.is_private(m.name) { named } else { named || m.kind != 0 || Some(m.name) == tells || a.fns[m.f as usize].reached || asked.get(&c).is_some_and(|n| n.has(m.name)) }
+            if a.is_private(m.name) { named } else { named || m.kind != 0 || Some(m.name) == tells || a.fns[m.f as usize].reached || sought(m.name) }
         };
         for m in a.p.classes[c as usize].methods.iter().filter(|m| !m.is_static).filter(wanted).collect::<Vec<_>>() {
             let Some(o) = a.find_single(OKind::Function(m.f)) else { continue };
@@ -215,8 +236,10 @@ fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patt
             nmethods += 1;
         }
         // The class itself, if the program asks anything for it.
-        if let (Some(n), Some(o)) = (a.p.atoms.find("constructor").filter(|&n| im.mentions(n)), a.find_single(OKind::Class(c))) {
-            let class = im.object(Fixed::Class(c), l.shape[&o], l.sizes[&o].max(16));
+        let plain = a.p.classes[c as usize].plain;
+        let itself = a.find_single(if plain { OKind::Function(a.p.classes[c as usize].ctor) } else { OKind::Class(c) });
+        if let (Some(n), Some(o)) = (a.p.atoms.find("constructor").filter(|&n| im.mentions(n) || sought(n)), itself) {
+            let class = if a.p.classes[c as usize].native == abi::NATIVE_TEXT { im.builtin(Bi::find("String").unwrap()) } else if plain { im.object(Fixed::Func(a.p.classes[c as usize].ctor), l.shape[&o], 16) } else { im.object(Fixed::Class(c), l.shape[&o], l.sizes[&o].max(16)) };
             methods.extend([p, im.atom(&a.p.atoms, l, n), class, 0]);
             nmethods += 1;
         }
@@ -252,15 +275,35 @@ fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patt
         let method = |n: Atom| matches!(a.obj(d.obj).kind, OKind::Class(c) if a.p.classes[c as usize].methods.iter().any(|m| m.is_static && m.name == n));
         let how = |n: Atom| match a.obj(d.obj).props.get(&n) {
             Some(p) if p.lent && !p.hidden => abi::NAME_HIDDEN | abi::NAME_LENT,
-            Some(p) if p.hidden => abi::NAME_HIDDEN,
+            Some(p) if p.hidden && !a.is_symbol(n) => abi::NAME_HIDDEN,
             _ => method(n) as u32 * abi::NAME_HIDDEN,
         };
         let list: Vec<u32> = d.names.iter().map(|&n| im.atom(&a.p.atoms, l, n) | how(n)).collect();
         let size = if let OKind::Function(f) = a.obj(d.obj).kind { l.caps[f as usize].1 } else { d.size };
         let above = if let OKind::Class(c) = a.obj(d.obj).kind { protos.get(&(a.p.classes.len() as u32 + c)).copied() } else { None };
-        let proto = d.proto.map_or(above.unwrap_or(0), |c| protos[&c]);
-        let made = if let OKind::Class(c) = a.obj(d.obj).kind { protos.get(&c).copied().unwrap_or(0) } else { 0 };
+        let proto = match d.root {
+            Root::Usual => above.unwrap_or(0),
+            Root::Nothing => abi::EMPTY,
+            Root::Class(c) if matches!(a.obj(d.obj).kind, OKind::Class(_)) => protos.get(&(a.p.classes.len() as u32 + c)).copied().unwrap_or(0),
+            Root::Class(c) => protos[&c],
+            Root::Inside => abi::INSIDE,
+        };
+        let made = match a.obj(d.obj).kind {
+            OKind::Class(c) => protos.get(&c),
+            OKind::Function(f) => a.makers.get(&f).and_then(|c| protos.get(c)),
+            _ => None,
+        };
+        let mut made = made.copied().unwrap_or(0);
         let error = if let OKind::Instance(c) = a.obj(d.obj).kind { a.error_of(c).map_or(0, |k| k as u32 + 1) } else { 0 };
+        let native = match a.obj(d.obj).kind {
+            OKind::Class(c) if a.p.classes[c as usize].native != 0 => a.p.classes[c as usize].native as u32 | abi::NATIVE_ABOVE,
+            OKind::Instance(c) => a.native_of(c).map_or(0, |c| {
+                made = im.atom(&a.p.atoms, l, a.p.classes[c as usize].held);
+                a.p.classes[c as usize].native as u32
+            }),
+            _ => 0,
+        };
+        let error = error | native << abi::NATIVE_SHIFT;
         let caps = if let OKind::Function(f) = a.obj(d.obj).kind {
             let n = |turn| l.caps[f as usize].0.iter().filter(|c| c.1.turn() == turn).count() as u32;
             n(0) | n(1) << 16
@@ -270,6 +313,11 @@ fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patt
         let flags = match a.obj(d.obj).kind {
             OKind::Class(_) => abi::KIND_CLASS,
             OKind::Function(f) if a.p.fns[f as usize].bare() => abi::KIND_BARE,
+            OKind::Function(f) if a.makers.contains_key(&f) && made == 0 => abi::KIND_MAKER,
+            OKind::Instance(_) if a.obj(d.obj).error => {
+                let other = |n: &str| a.p.atoms.find(n).is_some_and(|n| a.replaces(d.obj, n));
+                abi::KIND_NAMED * other("name") as u32 | abi::KIND_TOLD * other("message") as u32
+            }
             _ => 0,
         };
         shapes.extend([d.kind as u32 | flags, size, proto, d.aux, list.len() as u32, made, error, caps]);
@@ -297,17 +345,21 @@ fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patt
     for n in crate::infer::ERROR_PROPS.iter().filter(|_| errors) {
         im.text(&a.p.atoms, l, n);
     }
+    if a.objs.iter().any(|o| o.props.get(&a.p.above).is_some_and(|p| p.exists)) {
+        im.atom(&a.p.atoms, l, a.p.above);
+    }
     let atoms = im.strings();
     // The built-in functions this program can reach: by calling them, or by a method's name.
     let mut used: Vec<bool> = NAMES.iter().map(|n| n.1.split_once('#').is_some_and(|m| im.order.iter().any(|&a_| a.p.atoms.bytes(a_) == m.1.as_bytes()))).collect();
     im.called.iter().for_each(|b| used[b.0 as usize] = true);
-    let iterator = a.p.iterator.filter(|&n| im.mentions(n)).map_or(0, |n| im.atom(&a.p.atoms, l, n));
+    let mut known = |n: Option<Atom>| n.filter(|&n| im.mentions(n)).map_or(0, |n| im.atom(&a.p.atoms, l, n));
+    let (iterator, async_iterator, tag, above) = (known(a.p.iterator), known(a.p.async_iterator), known(a.p.tag), known(Some(a.p.above)));
     if iterator != 0 {
         // What the language's own lists have under this name.
         ["Array", "Map", "Set", "Iterator"].iter().filter_map(|c| Bi::find(&format!("{c}#\0iterator"))).for_each(|b| used[b.0 as usize] = true);
     }
     let objects: Vec<(Bi, u32)> = im.objects().filter_map(|(x, r)| if let Fixed::Builtin(b) = x { Some((b, r)) } else { None }).collect();
-    objects.iter().for_each(|x| used[x.0.0 as usize] = true);
+    objects.iter().filter(|x| x.0.standard().is_none()).for_each(|x| used[x.0.0 as usize] = true);
 
     let mut o = Object::new(object::BinaryFormat::MachO, object::Architecture::Aarch64, object::Endianness::Little);
     let mut v = object::write::MachOBuildVersion::default();
@@ -330,6 +382,9 @@ fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patt
         })
     };
     let start = symbol(&mut o, "ibex4_code", Some((text, code, 0)));
+    for (at, name) in &syms {
+        symbol(&mut o, name, Some((text, code + *at as u64, 0)));
+    }
     let mut externs: FxHashMap<&str, SymbolId> = Default::default();
     for (at, name) in out.externs {
         let s = *externs.entry(name).or_insert_with(|| symbol(&mut o, &format!("ibex4_{name}"), None));
@@ -338,7 +393,7 @@ fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patt
     }
     let ro = o.section_id(StandardSection::ReadOnlyData);
     let rel = o.section_id(StandardSection::ReadOnlyDataWithRel);
-    let counts = [im.data.len(), iterator as usize, l.shapes.len(), atoms.len(), im.homes.len(), out.frames.len(), out.handlers.len(), calls.len(), l.globals.len(), nmethods, patterns.len() / 3, main as usize];
+    let counts = [im.data.len(), iterator as usize, async_iterator as usize, tag as usize, above as usize, im.adopts as usize, l.shapes.len(), atoms.len(), im.homes.len(), out.frames.len(), out.handlers.len(), calls.len(), l.globals.len(), nmethods, patterns.len() / 5, im.symbols.len(), main as usize];
     let blobs = [
         std::mem::take(&mut im.data),
         bytes(shapes),
@@ -352,6 +407,7 @@ fn tables(a: &Infer, l: &Layout, im: &mut Image, out: Out, calls: Vec<u32>, patt
         bytes(globals),
         bytes(methods),
         bytes(patterns),
+        bytes(std::mem::take(&mut im.symbols)),
     ];
     let mut head = vec![0u8; 8 * (2 + blobs.len())];
     head.extend(bytes(counts.iter().map(|&n| n as u32)));

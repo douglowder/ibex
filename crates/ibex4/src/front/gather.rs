@@ -110,6 +110,6 @@ fn within(l: &Loops, b: B, id: usize) -> bool {
 }
 /// Can't this run any of the program's code, or look at a global? If it assigns a property of `v`, that's looked at anyway.
 fn harmless(f: &Func, x: V, v: V) -> bool {
-    matches!(f.op(x), Op::Num(_) | Op::Str(_) | Op::Undef | Op::Null | Op::Bool(_) | Op::Closure(_) | Op::NewObj(_) | Op::NewArr | Op::Regex(..) | Op::Builtin(_) | Op::NewCell)
+    matches!(f.op(x), Op::Num(_) | Op::Str(_) | Op::Sym(_) | Op::Undef | Op::Null | Op::Bool(_) | Op::Closure(_) | Op::NewObj(_) | Op::NewArr | Op::Regex(..) | Op::Builtin(_) | Op::NewCell)
         || matches!(f.op(x), Op::SetProp(_) | Op::DefProp(_) | Op::GetProp(_)) && f.args(x)[0] == v
 }

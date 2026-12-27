@@ -6,7 +6,7 @@ use oxc_syntax::operator::*;
 use std::sync::Arc;
 
 /// A fact: this value satisfies this rule, perhaps relative to another value.
-type Fact = (V, Rk, Option<V>);
+pub(super) type Fact = (V, Rk, Option<V>);
 
 impl<'a> Front<'a> {
     /// Records a fact for the variable or property the value came from, and for the object it was read from.
@@ -23,18 +23,16 @@ impl<'a> Front<'a> {
                 self.cx.read_from.insert(r, from);
             }
         }
+        // Even if reading the property again may give something else, the object is one that could give this.
         if let (Some((obj, name)), None) = (from, other) {
-            if !self.is_special(name) {
-                self.refine(obj, Rk::Prop(name, Arc::new(k)), &[], pos);
-            }
+            self.refine(obj, Rk::Prop(name, Arc::new(k)), &[], pos);
         }
     }
     fn refine(&mut self, v: V, k: Rk, other: &[V], pos: u32) -> Option<V> {
         let p = self.cx.came_by.get(&v).copied()?;
-        if self.current(p) != Some(v) {
-            return None;
-        }
-        let args: Vec<V> = [v].iter().chain(other).copied().collect();
+        // Another fact about it may have been noted already.
+        let now = self.current(p).filter(|&x| self.plain(x) == self.plain(v))?;
+        let args: Vec<V> = [now].iter().chain(other).copied().collect();
         let r = self.emit(Op::Refine(k), &args, pos);
         self.learn(p, r);
         Some(r)
@@ -78,16 +76,10 @@ impl<'a> Front<'a> {
                 let (c, yes, no) = self.compare(b);
                 self.branch(c, t, f, yes, no, pos);
             }
-            Expression::CallExpression(c) if self.builtin_callee(&c.callee) == Some("Array.isArray") && c.arguments.len() == 1 && !c.arguments[0].is_spread() => {
-                let v = self.expr(c.arguments[0].to_expression());
-                let g = self.emit(Op::Builtin(Bi::find("Array.isArray").unwrap()), &[], pos);
-                let u = self.undef();
-                let r = self.emit(Op::Call, &[g, u, v], pos);
-                self.branch(r, t, f, vec![(v, Rk::IsArray, None)], vec![(v, Rk::NotArray, None)], pos);
-            }
             e => {
                 let v = self.expr(e);
-                self.branch(v, t, f, vec![(v, Rk::Truthy, None)], vec![(v, Rk::Falsy, None)], pos);
+                let p = self.proof(v);
+                self.branch(v, t, f, p.yes, p.no, pos);
             }
         }
     }
@@ -159,9 +151,6 @@ impl<'a> Front<'a> {
             O::Instanceof => BinOp::InstanceOf,
         };
         let c = self.emit(Op::Bin(op), &[x, y], pos);
-        if self.p.coercions {
-            self.forget(None);
-        }
         let pair = |k: Rk, m: Rk| vec![(x, k, Some(y)), (y, m, Some(x))];
         let (yes, no) = match op {
             BinOp::Lt => (pair(Rk::Lt, Rk::Gt), pair(Rk::NotLt, Rk::NotGt)),

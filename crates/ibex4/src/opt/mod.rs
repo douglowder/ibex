@@ -10,7 +10,7 @@ mod carry;
 mod catch;
 mod copy;
 mod divide;
-mod effect;
+pub mod effect;
 mod entries;
 mod first;
 mod fold;
@@ -18,6 +18,7 @@ mod forms;
 mod hoist;
 mod inline;
 pub mod joins;
+mod intphi;
 mod lanes;
 mod later;
 mod loops;
@@ -26,12 +27,14 @@ mod nans;
 mod same;
 mod scalar;
 mod simplify;
+mod subscripts;
 mod sums;
 mod texts;
 mod thread;
 mod twins;
 mod unroll;
 mod value;
+mod wholes;
 mod words;
 
 use crate::image::Image;
@@ -39,9 +42,10 @@ use crate::infer::Infer;
 use crate::ir::*;
 use effect::Facts;
 
-/// What `--off` can name: the passes here, `patterns`, which makes machine code of regular expressions, and `reach`,
+/// What `--off` can name: the passes here, `estimate` (checked remainder using a reciprocal),
+/// `patterns`, which makes machine code of regular expressions, and `reach`,
 /// which lets the back end write branches as short as they can be.
-pub const PASSES: [&str; 32] = ["values", "inline", "catches", "scalars", "threads", "forms", "conditions", "choices", "polls", "hoist", "joins", "asides", "entries", "ranges", "texts", "words", "sums", "first", "nans", "bounds", "versions", "lanes", "unroll", "carry", "divide", "rare", "ladders", "tails", "later", "twins", "patterns", "reach"];
+pub const PASSES: [&str; 45] = ["cases", "places", "csinc", "addresses", "bitrem", "testbit", "intphi", "wide", "intrem", "subscripts", "storage", "estimate", "values", "inline", "catches", "scalars", "threads", "forms", "conditions", "choices", "polls", "hoist", "joins", "asides", "entries", "ranges", "texts", "words", "sums", "wholes", "first", "nans", "bounds", "versions", "lanes", "unroll", "carry", "divide", "rare", "ladders", "tails", "later", "twins", "patterns", "reach"];
 
 /// Does a character take one byte for sure?
 pub fn narrow(f: &Func, c: V) -> bool {
@@ -198,6 +202,7 @@ impl Opt {
         }
         let mut whole = false;
         self.pass("sums", f, |f| whole = sums::run(f));
+        self.pass("wholes", f, |f| whole |= wholes::run(f));
         if whole {
             self.pass("values", f, |f| value::run(f, facts));
             // Choosing between two integers is quicker than jumping.
@@ -235,14 +240,28 @@ impl Opt {
             branch::tidy(f);
         }
         self.pass("carry", f, |f| { carry::run(f, facts); });
-        self.pass("divide", f, divide::run);
+        self.pass("divide", f, |f| divide::run(f, self.on("bitrem")));
         self.pass("rare", f, branch::rare);
         self.pass("ladders", f, |f| { branch::ladders(f); });
         self.pass("tails", f, |f| { branch::tails(f); });
         self.pass("values", f, |f| value::run(f, facts));
         branch::tidy(f);
+        let mut indexed = false;
+        self.pass("subscripts", f, |f| indexed = subscripts::run(f));
+        if indexed {
+            self.pass("storage", f, |f| { subscripts::storage(f); });
+            self.pass("values", f, |f| value::run(f, facts));
+        }
+        self.pass("wide", f, subscripts::wide);
+        let mut integers = false;
+        self.pass("intphi", f, |f| integers = intphi::merge(f));
+        if integers {
+            self.pass("values", f, |f| value::simplify(f, facts, true));
+            branch::tidy(f);
+        }
         self.pass("later", f, |f| { later::run(f); });
         self.pass("twins", f, twins::run);
+        self.pass("addresses", f, subscripts::addresses);
         verify(f, "the last changes");
     }
     /// Functions whose every call was replaced are left out of the program.

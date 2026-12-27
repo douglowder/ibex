@@ -5,7 +5,7 @@ use super::*;
 use ibex4_regex::{Matcher, Regex};
 
 /// The most characters that are worked out, and the most pieces of text.
-const LONGEST: usize = 4096;
+pub(super) const LONGEST: usize = 4096;
 const MOST: usize = 1024;
 
 pub enum Answer {
@@ -17,6 +17,19 @@ pub enum Answer {
 }
 
 impl Infer {
+    /// Is this a function that looks at the object it's called on?
+    pub fn looks(&self, o: Obj) -> bool {
+        match self.obj(o).kind {
+            OKind::Function(f) => self.p.fns[f as usize].insts.iter().any(|i| i.op == Op::This),
+            OKind::Builtin(b) => b.name().contains('#'),
+            _ => false,
+        }
+    }
+    /// Is it one whatever it is, or can't that be told from the function itself?
+    pub(super) fn surely_looks(&self, t: &Ty) -> bool {
+        let all = t.objs.list();
+        t.objs.any() || t.only(OBJ) && !all.is_empty() && all.iter().all(|&o| self.looks(o)) || all.iter().any(|&o| matches!(self.obj(o).kind, OKind::Builtin(_)) && self.looks(o))
+    }
     /// The text of a value that can only be one string, if all of it is ASCII.
     fn ascii(&self, t: &Ty) -> Option<&[u8]> {
         let &[a] = t.strs.list() else { return None };
@@ -24,8 +37,11 @@ impl Infer {
     }
     /// What a method of strings gives here, always.
     pub fn answer(&self, b: Bi, this: &Ty, args: &[Ty]) -> Option<Answer> {
+        self.answer_for(b, self.ascii(this)?, args)
+    }
+    /// The same for a text of ASCII characters.
+    pub(super) fn answer_for(&self, b: Bi, s: &[u8], args: &[Ty]) -> Option<Answer> {
         use Answer::*;
-        let s = self.ascii(this)?;
         let len = s.len() as f64;
         let missing = |i: usize| args.get(i).is_none_or(|t| t.only(UNDEF));
         let text = |i: usize| self.ascii(args.get(i)?);
@@ -77,7 +93,7 @@ impl Infer {
                 let list = match (text(0), t.objs.list()) {
                     (Some(&[]), _) => s.iter().map(|&c| vec![c]).collect(),
                     (Some(by), _) => cut(s, |at| (at..=s.len()).find(|&i| s[i..].starts_with(by)).map(|i| (i, i + by.len()))),
-                    (_, &[o]) if self.only_regexes(t) => split_at(s, self.patterns.get(&o)?.as_ref()?, &self.p.atoms)?,
+                    (_, &[o]) if self.only_regexes(t) => split_at(s, self.patterns.get(&o)?.as_ref()?, &self.p)?,
                     _ => return None,
                 };
                 List(Some(list).filter(|l| l.len() <= MOST)?)
@@ -102,9 +118,11 @@ impl Infer {
             Answer::Text(t) => Ty::str(self.p.atoms.add(&t)),
             Answer::Num(n) => Ty::num(Num::constant(n)),
             Answer::Bool(b) => Ty::boolean(b),
+            // Which list a call makes has to be the same in every case.
+            Answer::List(_) if self.in_cases(r.0, r.1) => return None,
             Answer::List(l) => {
                 let items: Vec<Ty> = l.iter().map(|t| Ty::str(self.p.atoms.add(t))).collect();
-                let o = self.at(r.0, r.1, 0, OKind::Array);
+                let o = self.calling(b, r, |a| a.at(r.0, r.1, 0, OKind::Array));
                 self.array_of(o, &items);
                 Ty::obj(o)
             }
@@ -133,8 +151,8 @@ fn cut(s: &[u8], mut next: impl FnMut(usize) -> Option<(usize, usize)>) -> Vec<V
     out
 }
 /// The same for a pattern, if it's so simple that it can't take long.
-fn split_at(s: &[u8], p: &Pattern, atoms: &crate::front::Atoms) -> Option<Vec<Vec<u8>>> {
-    let source: Vec<u16> = atoms.get(p.source).encode_utf16().collect();
+fn split_at(s: &[u8], p: &Pattern, program: &crate::front::Program) -> Option<Vec<Vec<u8>>> {
+    let source: Vec<u16> = program.atoms.get(program.spelled(p.source, p.flags)).encode_utf16().collect();
     let re = Regex::new(&source, p.flags).ok()?;
     re.runs()?;
     let mut m = Matcher::default();

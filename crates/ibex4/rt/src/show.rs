@@ -2,30 +2,100 @@
 
 use crate::num::Buf;
 use crate::object;
+use crate::symbol;
 use crate::text::{self, Out, Text};
 use crate::vm::*;
-use crate::{array, map, ops, sys};
+use crate::{array, json, letters, map, ops, sys};
 use alloc::vec::Vec;
 use ibex4_abi::{self as abi, Kind};
 
-pub fn log(vm: Vm, fd: i32, a: &[V]) -> Res<()> {
+pub fn log(vm: Vm, fd: i32, a: &[V], indent: usize) -> Res<()> {
     let mut o = Out::default();
-    for (i, &v) in a.iter().enumerate() {
+    let done = if a.len() > 1 && ops::is_str(vm, a[0]) { fill(vm, &mut o, a)? } else { 0 };
+    for (i, &v) in a.iter().enumerate().skip(done) {
         if i > 0 {
             o.ascii(b" ");
         }
         if ops::is_str(vm, v) {
             o.text(text::text(vm, v as R));
         } else {
-            Show { vm, path: Vec::new(), indent: 0, last: 0, circular: Vec::new() }.value(&mut o, v)?;
+            inspect(vm, &mut o, v)?;
         }
     }
-    o.ascii(b"\n");
     let mut bytes = Vec::new();
     let r = o.done(vm);
     text::text(vm, r).utf8(&mut bytes);
-    sys::print(fd, &bytes);
+    print(fd, bytes, indent);
     Ok(())
+}
+/// Prints some lines, each this far to the right.
+pub fn print(fd: i32, mut bytes: Vec<u8>, indent: usize) {
+    if indent > 0 {
+        let mut out = Vec::new();
+        for (i, line) in bytes.split(|&c| c == b'\n').enumerate() {
+            out.extend((i > 0).then_some(b'\n'));
+            out.extend(core::iter::repeat_n(b' ', indent));
+            out.extend_from_slice(line);
+        }
+        bytes = out;
+    }
+    bytes.push(b'\n');
+    sys::print(fd, &bytes);
+}
+/// Writes a text with the values after it wherever `%s` or the like asks for one. Gives how many of all of them it used.
+fn fill(vm: Vm, o: &mut Out, a: &[V]) -> Res<usize> {
+    let t = text::text(vm, a[0] as R);
+    let (mut used, mut from, mut i) = (1, 0, 0);
+    while let Some(p) = t.find(Text::One(b"%"), i).filter(|p| p + 1 < t.len()) {
+        let c = t.at(p + 1);
+        i = p + 2;
+        let known = c < 128 && b"sdifjoOc".contains(&(c as u8));
+        if c != 37 && (used == a.len() || !known) {
+            continue;
+        }
+        o.text(t.part(from, p + (c == 37) as usize));
+        from = i;
+        if c == 37 {
+            continue;
+        }
+        let x = a[used];
+        used += 1;
+        let is_symbol = is_ref(x) && symbol::is(vm, x as R);
+        match c as u8 {
+            b's' if !is_ref(x) || object::is_object(vm, x as R) && !crate::callable(vm, x) && !has_text(vm, x)? => show(vm, o, x, 0)?,
+            b's' if is_symbol => symbol::write(vm, o, x as R),
+            b's' => o.text(text::text(vm, ops::to_str(vm, x)?)),
+            b'd' | b'i' | b'f' if is_symbol => o.ascii(b"NaN"),
+            b'd' => show(vm, o, num(ops::to_number(vm, x)?), 0)?,
+            k @ (b'i' | b'f') => {
+                let s = text::text(vm, ops::to_str(vm, x)?);
+                show(vm, o, num(if k == b'i' { letters::parse_int(s, 0) } else { letters::parse_float(s) }), 0)?;
+            }
+            b'j' => match json::stringify(vm, x, UNDEF, UNDEF) {
+                Err(Thrown) if is_circular(vm)? => o.ascii(b"[Circular]"),
+                r => o.text(text::text(vm, ops::to_str(vm, r?)?)),
+            },
+            b'O' => inspect(vm, o, x)?,
+            b'o' => sys::unsupported("`%o` in what `console.log` prints"),
+            _ => {}
+        }
+    }
+    o.text(t.part(from, t.len()));
+    Ok(used)
+}
+/// Did the program say how an object turns into text?
+fn has_text(vm: Vm, v: V) -> Res<bool> {
+    let name = vm.s().names.to_string;
+    Ok(object::given(vm, v, name) && crate::callable(vm, object::get(vm, v, name)?))
+}
+/// Was the last exception about an object that contains itself?
+fn is_circular(vm: Vm) -> Res<bool> {
+    let e = vm.d(abi::vm::EXC);
+    if !is_ref(e) || nullish(e) || !object::is_object(vm, e as R) || object::error_kind(vm, e as R).is_none() {
+        return Ok(false);
+    }
+    let m = object::get(vm, e, vm.s().names.message)?;
+    Ok(ops::is_str(vm, m) && text::text(vm, m as R).same(Text::One(json::CIRCULAR.as_bytes())))
 }
 fn is_name(t: Text) -> bool {
     t.len() > 0 && t.iter().enumerate().all(|(i, c)| c < 128 && ((c as u8).is_ascii_alphabetic() || c == 36 || c == 95 || i > 0 && (c as u8).is_ascii_digit()))
@@ -66,10 +136,15 @@ const LINE: usize = 80;
 
 /// Writes a value the way it prints inside an object.
 pub fn inspect(vm: Vm, o: &mut Out, v: V) -> Res<()> {
-    Show { vm, path: Vec::new(), indent: 0, last: 0, circular: Vec::new() }.value(o, v)
+    show(vm, o, v, 2)
+}
+fn show(vm: Vm, o: &mut Out, v: V, depth: usize) -> Res<()> {
+    Show { vm, depth, path: Vec::new(), indent: 0, last: 0, circular: Vec::new() }.value(o, v)
 }
 struct Show {
     vm: Vm,
+    /// Objects in more objects than this are only named.
+    depth: usize,
     /// The objects being printed, from the outside in.
     path: Vec<R>,
     indent: usize,
@@ -89,22 +164,30 @@ impl Show {
             o.ascii(Buf::of(x).get());
             return Ok(());
         }
-        let r = v as R;
-        let kind = vm.kind(r);
+        // Nobody sees that it's a proxy.
+        let r = crate::proxy::target(vm, v as R);
+        let v = abi::reference(r);
+        let kind = vm.kind(self.held(r));
         match kind {
             Kind::Str1 | Kind::Str2 | Kind::Rope => quote(o, text::text(vm, r)),
+            Kind::Symbol => symbol::write(vm, o, r),
             Kind::Oddball => {
                 let s = ops::to_str(vm, v)?;
                 o.text(text::text(vm, s));
             }
-            Kind::Builtin if object::added_names(vm, r).is_empty() => self.function(o, r),
-            Kind::Function if !object::names(vm, r).iter().any(|p| p.attrs() & object::HIDDEN == 0) => self.function(o, r),
-            Kind::Iter | Kind::Generator if map::over_table(vm, r).is_none() => {
+            Kind::Standard => {
+                let (a, b, c) = crate::standard::shown(vm, r);
+                [a, b, c].iter().for_each(|x| o.ascii(x.as_bytes()));
+            }
+            Kind::Builtin | Kind::Function if self.shown(r).is_empty() => self.function(o, r),
+            Kind::Iter | Kind::Generator | Kind::Stream if map::over_table(vm, r).is_none() => {
                 o.ascii(b"Object [");
                 o.ascii(map::tag(vm, r).as_bytes());
                 o.ascii(b"] {}");
             }
             Kind::Regex if object::added_names(vm, r).is_empty() => o.join(crate::regex::written(vm, r)),
+            Kind::Object if crate::date::is(vm, r) && self.shown(r).is_empty() => self.date(o, r),
+            Kind::Object if object::is_text(vm, r) && self.shown(r).is_empty() => self.boxed(o, r),
             _ if self.path.contains(&r) => {
                 let i = self.circular.iter().position(|&x| x == r).unwrap_or(self.circular.len());
                 if i == self.circular.len() {
@@ -116,24 +199,32 @@ impl Show {
             }
             Kind::Object if self.is_error(r) && self.shown(r).is_empty() => o.join(self.error(v)?),
             // Too deep to say more, unless there's nothing more to say.
-            _ if self.path.len() > 2 && !self.is_empty(r, kind) => {
-                let class = object::class_name(vm, r);
+            Kind::Object if self.path.len() > self.depth && !self.is_empty(r, kind) && self.is_orphan(r) => self.orphan(o, r),
+            _ if self.path.len() > self.depth && !self.is_empty(r, kind) => {
+                let class = crate::proto::maker(vm, r);
+                let name = match kind {
+                    _ if class != 0 && self.held(r) != r => text::text(vm, class),
+                    Kind::Arr => Text::One(b"Array"),
+                    Kind::Map => Text::One(b"Map"),
+                    Kind::Set => Text::One(b"Set"),
+                    Kind::WeakMap => Text::One(b"WeakMap"),
+                    Kind::WeakSet => Text::One(b"WeakSet"),
+                    Kind::Promise => Text::One(b"Promise"),
+                    Kind::Buffer => Text::One(b"ArrayBuffer"),
+                    Kind::Function => Text::One(b"Function"),
+                    Kind::Typed => Text::One(abi::TYPED_NAMES[(vm.shape(r) - abi::shape::TYPED) as usize].as_bytes()),
+                    _ if class != 0 => text::text(vm, class),
+                    Kind::Object => Text::One(object::error_kind(vm, r).map_or("Object", |k| abi::ERRORS[k]).as_bytes()),
+                    _ => Text::One(b"Object"),
+                };
                 o.ascii(b"[");
-                match kind {
-                    Kind::Arr => o.ascii(b"Array"),
-                    Kind::Map => o.ascii(b"Map"),
-                    Kind::Set => o.ascii(b"Set"),
-                    Kind::Promise => o.ascii(b"Promise"),
-                    Kind::Function => o.ascii(b"Function"),
-                    Kind::Iter => {
-                        o.ascii(b"Object [");
-                        o.ascii(map::tag(vm, r).as_bytes());
-                        o.ascii(b"]");
-                    }
-                    Kind::Typed => o.ascii(abi::TYPED_NAMES[(vm.shape(r) - abi::shape::TYPED) as usize].as_bytes()),
-                    _ if class != 0 => o.text(text::text(vm, class)),
-                    _ => o.ascii(b"Object"),
+                o.text(name);
+                if kind == Kind::Iter {
+                    o.ascii(b" [");
+                    o.ascii(map::tag(vm, r).as_bytes());
+                    o.ascii(b"]");
                 }
+                self.tagged(o, r, name);
                 o.ascii(b"]");
             }
             _ => {
@@ -148,13 +239,63 @@ impl Show {
         }
         Ok(())
     }
+    /// The object itself, or the collection in one of a class that extends a built-in class of collections.
+    fn held(&self, r: R) -> R {
+        if object::native(self.vm, r).is_some_and(abi::is_base) && !object::is_text(self.vm, r) { object::inner(self.vm, r) as R } else { r }
+    }
+    /// What an object's class calls itself, or what it's called otherwise.
+    fn class(&self, r: R, or: &'static str) -> Text {
+        let class = crate::proto::maker(self.vm, r);
+        if self.held(r) != r && class != 0 { text::text(self.vm, class) } else { Text::One(or.as_bytes()) }
+    }
     fn is_empty(&self, r: R, kind: Kind) -> bool {
         let none = match kind {
             Kind::Arr | Kind::Typed => array::len(self.vm, r) == 0,
-            Kind::Map | Kind::Set => self.vm.w(r + abi::MAP_SIZE) == 0,
-            k => k == Kind::Object,
+            Kind::Map | Kind::Set => self.vm.w(self.held(r) + abi::MAP_SIZE) == 0,
+            k => k == Kind::Object && object::native(self.vm, r).is_none(),
         };
         none && self.shown(r).is_empty()
+    }
+    /// A date, with the name of its class if that's another one.
+    fn date(&self, o: &mut Out, r: R) {
+        let (vm, class) = (self.vm, crate::proto::maker(self.vm, r));
+        let name = if class != 0 { text::text(vm, class) } else { Text::One(b"Date") };
+        if !name.same(Text::One(b"Date")) || self.tag(r).is_some() {
+            o.text(name);
+            self.tagged(o, r, name);
+            o.ascii(b" ");
+        }
+        crate::date::write(vm, o, crate::date::time_of(vm, r), 4);
+    }
+    /// What `new String` made.
+    fn boxed(&self, o: &mut Out, r: R) {
+        let vm = self.vm;
+        if !text::text(vm, crate::proto::maker(vm, r)).same(Text::One(b"String")) || self.tag(r).is_some() {
+            sys::unsupported("printing an object of a class that extends `String`");
+        }
+        o.ascii(b"[String: ");
+        quote(o, text::text(vm, object::inner(vm, r) as R));
+        o.ascii(b"]");
+    }
+    /// What an object of one of the language's own classes written in JavaScript has to say.
+    fn native(&mut self, r: R) -> Res<Vec<Out>> {
+        let vm = self.vm;
+        if object::native(vm, r) != Some("DataView") {
+            return Ok(Vec::new());
+        }
+        let b = object::inner(vm, r) as R;
+        let about = [("[byteLength]: ", array::len(vm, b) as f64), ("[byteOffset]: ", crate::typed::offset(vm, b) as f64)];
+        let mut all: Vec<(&str, V)> = about.map(|(name, n)| (name, num(n))).to_vec();
+        all.push(("[buffer]: ", abi::reference(crate::typed::buffer(vm, b))));
+        let mut out = Vec::new();
+        for (name, x) in all {
+            let mut p = Out::default();
+            p.ascii(name.as_bytes());
+            let x = self.item(x)?;
+            p.join(x);
+            out.push(p);
+        }
+        Ok(out)
     }
     fn is_error(&self, r: R) -> bool {
         self.vm.kind(r) == Kind::Object && object::error_kind(self.vm, r).is_some()
@@ -166,15 +307,20 @@ impl Show {
         let error = self.is_error(r);
         let mut all = if object::is_plain(vm, r) { object::names(vm, r) } else { object::added_names(vm, r) };
         let cause = |p: &object::Prop| error && p.attrs() & object::HIDDEN != 0 && p.name == n.cause;
-        let last = all.iter().position(cause).or_else(|| all.iter().position(|p| p.name == n.iterator)).map(|i| all.remove(i));
-        all.retain(|p| p.attrs() & object::HIDDEN == 0 && !(error && [n.name, n.message, n.stack].contains(&p.name)));
-        all.extend(last);
+        let cause = all.iter().position(cause).map(|i| all.remove(i));
+        all.retain(|p| object::given_as(vm, p.name, p.attrs()) & object::HIDDEN == 0 && !(error && [n.name, n.message, n.stack].contains(&p.name)));
+        // Symbols come last.
+        all.sort_by_key(|p| symbol::is(vm, p.name));
+        all.extend(cause);
         all
     }
     /// An error's name, message and stack, as they are now.
     fn error(&mut self, v: V) -> Res<Out> {
         let vm = self.vm;
         let n = &vm.s().names;
+        if self.tag(v as R).is_some() {
+            sys::unsupported("printing an error with a `Symbol.toStringTag`");
+        }
         let get = |k: R| object::get(vm, v, k).and_then(|x| ops::to_str(vm, x)).map(|s| text::flat(vm, s));
         let (stack, name, message) = (get(n.stack)?, get(n.name)?, get(n.message)?);
         let (stack, name) = (text::text(vm, stack), text::text(vm, name));
@@ -186,7 +332,7 @@ impl Show {
             return Ok(out);
         };
         // A class whose name says more than the error's own.
-        let class = object::class_name(vm, v as R);
+        let class = crate::proto::maker(vm, v as R);
         let ends = |t: Text, end: &'static [u8]| t.len() >= end.len() && t.part(t.len() - end.len(), t.len()).same(Text::One(end));
         let mut plain = true;
         if class != 0 && ends(name, b"Error") && !text::text(vm, class).same(name) {
@@ -217,12 +363,62 @@ impl Show {
         }
         Ok(lines)
     }
+    /// What `Symbol.toStringTag` gives, unless it's listed with the other properties.
+    fn tag(&self, r: R) -> Option<R> {
+        let (vm, n) = (self.vm, self.vm.s().names.tag);
+        if n == 0 || !object::given(vm, abi::reference(r), n) {
+            // What the language's own classes give, one of which can be above this.
+            let own = matches!(vm.kind(r), Kind::Object);
+            return if own { object::standard_tag(vm, abi::reference(r)) } else { None };
+        }
+        if self.shown(r).iter().any(|p| p.name == n) {
+            return None;
+        }
+        // A getter that throws gives none.
+        let x = object::get(vm, abi::reference(r), n).unwrap_or(UNDEF);
+        (ops::is_str(vm, x) && text::len(vm, x as R) > 0).then(|| text::flat(vm, x as R))
+    }
+    /// Adds an object's tag to what was just written, unless the name of the object's class says the same.
+    fn tagged(&self, o: &mut Out, r: R, name: Text) {
+        // `Map` in `MyMap` or `MapOfAll` says it, `Map` in `Mapper` doesn't.
+        let ends = |i: usize| i == name.len() || name.at(i) < 128 && (name.at(i) as u8).is_ascii_uppercase();
+        let said = |t: &Text| name.find(*t, 0).is_some_and(|i| ends(i + t.len()));
+        if let Some(t) = self.tag(r).map(|t| text::text(self.vm, t)).filter(|t| !said(t)) {
+            o.ascii(b" [");
+            o.text(t);
+            o.ascii(b"]");
+        }
+    }
+    /// The name and size of a collection, and its tag.
+    fn sized(&self, o: &mut Out, r: R, name: &'static str, n: u32) {
+        o.text(self.class(r, name));
+        o.ascii(b"(");
+        int(o, n);
+        o.ascii(b")");
+        self.tagged(o, r, self.class(r, name));
+        o.ascii(b" ");
+    }
+    fn is_orphan(&self, r: R) -> bool {
+        !self.is_error(r) && object::proto(self.vm, r) == abi::EMPTY
+    }
+    /// The name of an object without a prototype. V8 takes it from the tag, if that's simply a text.
+    fn orphan(&self, o: &mut Out, r: R) {
+        let (vm, n) = (self.vm, self.vm.s().names.tag);
+        let own = Some(n).filter(|&n| n != 0).and_then(|n| object::own(vm, r, n));
+        let own = own.filter(|s| s.attrs & object::ACCESSOR == 0 && self.tag(r).is_none()).map(|s| s.get(vm)).filter(|&x| ops::is_str(vm, x));
+        let name = own.map_or(Text::One(b"Object"), |x| text::text(vm, x as R));
+        o.ascii(b"[");
+        o.text(name);
+        o.ascii(b": null prototype]");
+        self.tagged(o, r, name);
+    }
     fn function(&self, o: &mut Out, r: R) {
         let vm = self.vm;
-        let kind = if vm.kind(r) == Kind::Function { object::told(vm, r).2 } else { abi::FN_PLAIN };
+        let kind = if vm.kind(r) == Kind::Function && object::native_class(vm, r).is_none() { object::told(vm, r).2 } else { abi::FN_PLAIN };
         o.ascii(match kind {
             abi::FN_ASYNC => b"[AsyncFunction",
             abi::FN_GENERATOR => b"[GeneratorFunction",
+            abi::FN_STREAM => b"[AsyncGeneratorFunction",
             abi::FN_CLASS => b"[class",
             _ => b"[Function",
         });
@@ -234,6 +430,7 @@ impl Show {
             o.text(name);
         }
         if kind == abi::FN_CLASS {
+            self.tagged(o, r, Text::One(b"Function"));
             let above = object::proto(vm, r);
             if above != 0 {
                 o.ascii(b" extends ");
@@ -241,6 +438,19 @@ impl Show {
             }
         }
         o.ascii(b"]");
+        if vm.kind(r) == Kind::Builtin && name.len() == 0 {
+            // `Function.prototype` is an object like all others otherwise.
+            o.ascii(b" Object");
+        }
+        if kind != abi::FN_CLASS {
+            let class: &[u8] = match kind {
+                abi::FN_ASYNC => b"AsyncFunction",
+                abi::FN_GENERATOR => b"GeneratorFunction",
+                abi::FN_STREAM => b"AsyncGeneratorFunction",
+                _ => b"Function",
+            };
+            self.tagged(o, r, Text::One(class));
+        }
     }
     fn item(&mut self, v: V) -> Res<Out> {
         let mut p = Out::default();
@@ -262,8 +472,9 @@ impl Show {
                 close = b']';
                 let n = array::len(vm, r);
                 if kind == Kind::Typed {
-                    open.ascii(abi::TYPED_NAMES[(vm.shape(r) - abi::shape::TYPED) as usize].as_bytes());
-                    count(&mut open, n);
+                    self.sized(&mut open, r, abi::TYPED_NAMES[(vm.shape(r) - abi::shape::TYPED) as usize], n);
+                } else if self.tag(r).is_some() {
+                    self.sized(&mut open, r, "Array", n);
                 }
                 open.ascii(b"[");
                 let mut i = 0;
@@ -291,9 +502,9 @@ impl Show {
             }
             Kind::Map | Kind::Set => {
                 let is_map = kind == Kind::Map;
-                let n = vm.w(r + abi::MAP_SIZE);
-                open.ascii(if is_map { b"Map" } else { b"Set" });
-                count(&mut open, n);
+                let v = abi::reference(self.held(r));
+                let n = vm.w(v as R + abi::MAP_SIZE);
+                self.sized(&mut open, r, if is_map { "Map" } else { "Set" }, n);
                 open.ascii(b"{");
                 let it = map::iterate(vm, v, 0, 0)?;
                 let keys = map::iterate(vm, v, 1, 0)?;
@@ -308,6 +519,15 @@ impl Show {
                     parts.push(p);
                 }
                 more = n - parts.len() as u32;
+            }
+            Kind::WeakMap | Kind::WeakSet => {
+                let name = self.class(r, if kind == Kind::WeakMap { "WeakMap" } else { "WeakSet" });
+                open.text(name);
+                self.tagged(&mut open, r, name);
+                open.ascii(b" {");
+                let mut p = Out::default();
+                p.ascii(b"<items unknown>");
+                parts.push(p);
             }
             Kind::Iter => {
                 let (_, pairs) = map::over_table(vm, r).unwrap();
@@ -355,20 +575,50 @@ impl Show {
                 }
                 parts.push(p);
             }
+            Kind::Buffer => {
+                open.ascii(b"ArrayBuffer {");
+                let (n, mut p) = (array::len(vm, r), Out::default());
+                p.ascii(b"[Uint8Contents]: <");
+                for i in 0..n.min(100) {
+                    let x: u8 = vm.get(vm.w(r + abi::ARR_STORE) + i);
+                    if i > 0 {
+                        p.ascii(b" ");
+                    }
+                    p.ascii(&[x >> 4, x & 15].map(|d| b"0123456789abcdef"[d as usize]));
+                }
+                if n > 100 {
+                    p.ascii(b" ... ");
+                    int(&mut p, n - 100);
+                    p.ascii(if n == 101 { b" more byte" } else { b" more bytes" });
+                }
+                p.ascii(b">");
+                let mut size = Out::default();
+                size.ascii(b"[byteLength]: ");
+                int(&mut size, n);
+                parts.extend([p, size]);
+            }
             _ => {
-                let class = if kind == Kind::Object { object::class_name(vm, r) } else { 0 };
+                let class = if kind == Kind::Object { crate::proto::maker(vm, r) } else { 0 };
+                let tag = if kind == Kind::Object && !self.is_error(r) { self.tag(r) } else { None };
                 match kind {
                     _ if self.is_error(r) => open.join(self.error(v)?),
                     Kind::Function | Kind::Builtin => self.function(&mut open, r),
                     Kind::Regex => open.join(crate::regex::written(vm, r)),
+                    _ if crate::date::is(vm, r) => self.date(&mut open, r),
+                    _ if object::is_text(vm, r) => self.boxed(&mut open, r),
                     _ if class != 0 => open.text(text::text(vm, class)),
-                    _ if object::proto(vm, r) == abi::EMPTY => open.ascii(b"[Object: null prototype]"),
+                    _ if self.is_orphan(r) => self.orphan(&mut open, r),
+                    _ if tag.is_some() => open.ascii(b"Object"),
                     _ => {}
+                }
+                if tag.is_some() && !self.is_orphan(r) && !crate::date::is(vm, r) {
+                    self.tagged(&mut open, r, text::text(vm, if class != 0 { class } else { vm.s().names.object_name }));
                 }
                 if open.len() > 0 {
                     open.ascii(b" ");
                 }
                 open.ascii(b"{");
+                parts = self.native(r)?;
             }
         }
         if more > 0 {
@@ -380,9 +630,9 @@ impl Show {
         }
         for p in self.shown(r) {
             let mut t = Out::default();
-            let n = text::view(vm, p.name);
-            if p.name == vm.s().names.iterator {
-                t.ascii(b"Symbol(Symbol.iterator)");
+            let n = if symbol::is(vm, p.name) { Text::One(b"") } else { text::view(vm, p.name) };
+            if symbol::is(vm, p.name) {
+                symbol::write(vm, &mut t, p.name);
             } else if p.attrs() & object::HIDDEN != 0 {
                 t.push(b'[' as u16);
                 t.text(n);
@@ -499,9 +749,4 @@ fn group(parts: Vec<Out>, more: bool, right: bool, indent: usize) -> Vec<Out> {
 }
 fn int(o: &mut Out, n: u32) {
     o.ascii(Buf::of(n as f64).get());
-}
-fn count(o: &mut Out, n: u32) {
-    o.ascii(b"(");
-    int(o, n);
-    o.ascii(b") ");
 }

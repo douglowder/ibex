@@ -1034,3 +1034,19 @@ const seven = () => 7; for (const f of [async () => [...(await seven())], async 
 // A result that can only be `NaN`, handed to a function that asks what it is.
 const text = (x) => { if (typeof x === 'number') return String(x); return 'other'; }, run = (f) => { console.log(text(f())); };
 run(() => { const a = () => 1.5, b = () => undefined; return Math.max(a(), b()); });
+// ---- 167
+// A `var` that changes while a function waits, which it does once, from `undefined`.
+async function kept() { const a = x; await 0; return [a, x]; } const p = kept(); var x = 5; console.log(await p);
+function* steps() { const a = y; yield a; yield y; const b = y; yield b; } const it = steps(); console.log(it.next().value); var y = 7; console.log(it.next().value, it.next().value);
+async function both() { const a = z; await 0; const b = z; return a === b ? 'same' : `${a} then ${b}`; } const q = both(); var z = 'late'; console.log(await q);
+// ---- 168
+// A class whose parent is `undefined`, and one with a parent that a function gives.
+const t = (f) => { try { console.log(f()); } catch (e) { console.log(e.name, e.message); } }, none = [][0], give = (x) => x; class Base { static x = 1; y = 2; }
+t(() => { class A extends none {} return A.x; }); class B extends give(Base) {} console.log(B.x, new B().y);
+// ---- 169
+// A getter whose name is kept, in other objects, where this one keeps the property that follows.
+const x = {}; x.next = () => 5; const make = (m) => ({ get next() { return m.next; }, set last(v) {}, default: m });
+const a = make(x), b = make({ next: a }); console.log(a.default, a.next(), b.default.next === a, b); const c = {}; Object.defineProperty(c, 'next', { get: () => 1, enumerable: true }); c.default = x; console.log(c.default === x, c);
+// ---- 170
+// The flags of a pattern that can be one of several, compared with texts that the program writes.
+for (const r of [/a/gm, /b/g, /c/]) { const f = r.flags; console.log(f === 'gm', f === 'g', f === '', { gm: 1, g: 2 }[f]); switch (f) { case 'gm': console.log('both'); break; case 'g': console.log('one'); } }

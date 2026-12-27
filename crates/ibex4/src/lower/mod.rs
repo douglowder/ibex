@@ -3,18 +3,26 @@
 //!
 //! @ref LLP 0038#7-the-compiler — lowering reads types and homes; nothing after it needs them
 
+mod adopt;
+mod among;
 mod arrays;
+mod buffers;
 mod builtins;
 mod calls;
+mod dates;
 mod frozen;
 mod iterate;
 mod letters;
 mod lists;
+mod makers;
 mod matches;
 mod objects;
 mod ops;
+mod places;
 mod private;
 mod promises;
+mod proxies;
+mod streams;
 mod tables;
 mod text;
 
@@ -22,6 +30,7 @@ pub use calls::wrapper;
 pub use objects::admits;
 pub use ops::js_int;
 
+use crate::builtins::Bi;
 use crate::image::{Fixed, Image, Native};
 use crate::infer::{Infer, OKind, Obj};
 use crate::ir::*;
@@ -74,20 +83,41 @@ pub struct Low<'a> {
     cuts: FxHashMap<V, (V, V, V)>,
     /// The properties so far of objects that are made in one go.
     parts: FxHashMap<V, Vec<(Atom, Arg)>>,
+    /// The built-in that is being called, if the instruction can call several.
+    calling: Option<Bi>,
+    /// Estimate a quotient only when the remainder is checked.
+    estimate: bool,
+    intrem: bool,
+    /// Do places that read a property remember where it was?
+    places: bool,
     /// Does the program check every type?
     check: bool,
     /// What values are known to be in the branch that is being made.
     narrowed: FxHashMap<V, &'a Ty>,
+    /// For the names that a `for-in` loop goes over, the shape of the object that has them (see `vm::LISTS`).
+    lists: FxHashMap<V, V>,
+    /// Methods that are being read from values that aren't of some kind, or aren't without properties of their own.
+    tried: Vec<(V, among::Among)>,
+    /// A loop is being made that nothing may lead to, because the code before it turned out not to go on.
+    hoped: bool,
+    /// What stands for values that such code would have made.
+    lacking: Vec<V>,
+    /// Methods that weren't read where the program does, except from a proxy.
+    unread: FxHashSet<V>,
+    /// The call being made is of a function that a proxy asks, whose copy for one name is meant.
+    asking: bool,
 }
 
-/// `native` says whether regular expressions become machine code. Their functions come after all others.
-pub fn run(a: &Infer, l: &Layout, im: &mut Image, native: bool, check: bool) -> Result<Vec<Option<Func>>, String> {
+/// Functions for native regular expressions come after all others.
+pub fn run(a: &Infer, l: &Layout, im: &mut Image, opt: &crate::opt::Opt, check: bool) -> Result<Vec<Option<Func>>, String> {
     let mut out = vec![];
     let mut patterns = vec![];
-    for (source, flags) in a.known_patterns().into_iter().filter(|_| native) {
-        if let Some((g, groups)) = crate::pattern::compile(im, &a.p.atoms.get(source), flags) {
-            im.patterns.push(Native { source, flags, groups, f: (a.p.fns.len() + patterns.len()) as FnId });
+    for (source, flags) in a.known_patterns().into_iter().filter(|_| opt.on("patterns")) {
+        let (text, f) = (a.p.atoms.get(a.p.spelled(source, flags)), (a.p.fns.len() + patterns.len()) as FnId);
+        if let Some((g, groups)) = crate::pattern::compile(im, &text, flags, false) {
             patterns.push(Some(g));
+            let wide = crate::pattern::compile(im, &text, flags, true).map(|x| patterns.push(Some(x.0)));
+            im.patterns.push(Native { source, flags, groups, f, wide: wide.map(|_| f + 1) });
         }
     }
     let mut errors = vec![];
@@ -124,8 +154,18 @@ pub fn run(a: &Infer, l: &Layout, im: &mut Image, native: bool, check: bool) -> 
             texts: Low::find_texts(a, f, src),
             cuts: Default::default(),
             parts: Default::default(),
+            calling: None,
+            estimate: opt.on("estimate"),
+            intrem: opt.on("intrem"),
+            places: opt.on("places"),
             check,
             narrowed: Default::default(),
+            lists: Default::default(),
+            tried: vec![],
+            hoped: false,
+            lacking: vec![],
+            unread: Default::default(),
+            asking: false,
         };
         w.function();
         errors.append(&mut w.errors);
@@ -136,6 +176,7 @@ pub fn run(a: &Infer, l: &Layout, im: &mut Image, native: bool, check: bool) -> 
         out.push(Some(g));
     }
     out.extend(patterns);
+    im.adopts = adopt::types(a, l, im)?;
     // Only functions that can be running twice need to check the stack.
     out.iter_mut().zip(&l.recursive).filter_map(|(g, &r)| Some((g.as_mut()?, r))).for_each(|(g, r)| g.recursive = r);
     errors.sort();
@@ -147,9 +188,33 @@ pub fn run(a: &Infer, l: &Layout, im: &mut Image, native: bool, check: bool) -> 
 }
 
 impl<'a> Low<'a> {
+    /// The object that an instruction makes.
+    fn site(&self, v: V, k: u8) -> Option<Obj> {
+        self.a.site(self.f, v, self.calling, k)
+    }
+    /// Makes code for calling a built-in, unless that isn't supported.
+    fn calling(&mut self, b: Bi, run: impl FnOnce(&mut Self)) {
+        let outer = self.calling;
+        self.calling = outer.or(Some(b));
+        match self.a.stopped(self.f, self.now, self.calling) {
+            Some(what) => self.unsupported(what),
+            None => run(self),
+        }
+        self.calling = outer;
+    }
     fn unsupported(&mut self, what: &str) {
-        self.errors.push((self.pos, format!("{what} isn't supported yet")));
+        let what = format!("{what} isn't supported yet");
+        if self.a.p.stops {
+            self.give_up(&what);
+            return self.im.stops.push((self.pos, what));
+        }
+        self.errors.push((self.pos, what));
         self.stop();
+    }
+    /// Ends the program, which says where it was and why.
+    fn give_up(&mut self, why: &str) {
+        let text = self.text(&format!("{}: {why}", self.a.p.at(self.pos)));
+        self.rt(Rt::stop, &[text]);
     }
 
     // ----- building -----
@@ -349,6 +414,15 @@ impl<'a> Low<'a> {
         let r = self.im.text(&self.a.p.atoms, self.l, s);
         self.k(r as i64, Rep::Ref)
     }
+    /// `undefined`, for something that isn't there. Where the result can only be a number the analysis knows that it's
+    /// always there, as when a loop reads an object under the names that it lists.
+    fn missing(&mut self, rep: Rep) -> V {
+        if matches!(rep, Rep::I32 | Rep::I64 | Rep::F64) {
+            self.stop();
+            return NONE;
+        }
+        self.known(Known::Odd(abi::UNDEF), rep)
+    }
     fn known(&mut self, k: Known, want: Rep) -> V {
         let r = match k {
             Known::Num(n) => {
@@ -362,10 +436,11 @@ impl<'a> Low<'a> {
                 return self.conv(x, want);
             }
             Known::Odd(r) => r,
-            Known::Str(a) => self.im.atom(&self.a.p.atoms, self.l, a),
+            Known::Str(a) | Known::Sym(a) => self.im.atom(&self.a.p.atoms, self.l, a),
             Known::Func(f) => self.fn_object(f),
             Known::Class(c) => self.class_object(c),
-            Known::Builtin(b) => self.im.builtin(b),
+            Known::Proto(c) => self.proto_object(c),
+            Known::Builtin(b) | Known::Standard(b) => self.im.builtin(b),
         };
         let x = self.k(r as i64, Rep::Ref);
         if want == Rep::Ref && r >= 40 {
@@ -376,6 +451,9 @@ impl<'a> Low<'a> {
     fn fn_object(&mut self, f: FnId) -> u32 {
         let o = self.a.find_single(OKind::Function(f)).unwrap();
         self.im.object(Fixed::Func(f), self.l.shape[&o], 16)
+    }
+    fn proto_object(&mut self, c: u32) -> u32 {
+        self.im.object(Fixed::Proto(c), shape::PLAIN, 16)
     }
     fn class_object(&mut self, c: u32) -> u32 {
         let o = self.a.find_single(OKind::Class(c)).unwrap();
@@ -388,8 +466,13 @@ impl<'a> Low<'a> {
             return self.known(k, r);
         }
         let x = self.val[v as usize];
-        if x == NONE && !self.errors.is_empty() {
-            return self.k(0, rep_of(self.ty(v)));
+        if x == NONE && (self.hoped || !self.errors.is_empty()) {
+            let x = match rep_of(self.ty(v)) {
+                Rep::F64 => self.f(0.0),
+                r => self.k(0, r),
+            };
+            self.lacking.push(x);
+            return x;
         }
         assert!(x != NONE, "{}: v{v} = {:?} was never lowered, type {:?}\n{}", self.src.name, self.src.op(v), self.ty(v), self.src.dump(&|a| self.a.p.atoms.get(a)));
         x
@@ -525,7 +608,7 @@ impl<'a> Low<'a> {
         }
         p.extend(s.this);
         p.extend(s.params.iter().map(|x| x.1));
-        p.extend(s.rest.map(|_| Rep::Ref));
+        p.extend(s.rest.map(|_| if s.counted { Rep::I32 } else { Rep::Ref }));
         self.out.params = p;
         self.out.ret = s.ret.0;
         self.out.nslots = self.src.nslots;
@@ -551,7 +634,6 @@ impl<'a> Low<'a> {
         self.find_chains(&order);
         let polls = self.loops_to_poll();
         let mut done = FxHashSet::default();
-        let mut hoped = false;
         for &b in &order {
             self.from = b;
             self.cur = self.entry[&b];
@@ -559,7 +641,7 @@ impl<'a> Low<'a> {
             // Lowering may have found that nothing leads here. In a loop, what does may only come later.
             if b != 0 && self.out.b(self.cur).preds.is_empty() {
                 if self.src.b(b).preds.iter().any(|&p| p != b && !done.contains(&p) && self.taken(p, b)) {
-                    hoped = true;
+                    self.hoped = true;
                 } else {
                     self.start(self.cur);
                 }
@@ -598,7 +680,7 @@ impl<'a> Low<'a> {
                 self.term(b);
             }
         }
-        if hoped {
+        if self.hoped {
             self.drop_unreached();
         }
         self.fill_phis();
@@ -606,11 +688,13 @@ impl<'a> Low<'a> {
     /// In a program that checks itself: is this value what its type says?
     fn check(&mut self, v: V) {
         let t = self.ty(v);
-        if !self.check || self.dead || t.is_none() || self.val[v as usize] == NONE || constant(self.a, t).is_some() {
+        // A text that nobody uses isn't made into the one name that it is.
+        if !self.check || self.dead || t.is_none() || self.val[v as usize] == NONE || self.uses[v as usize] == 0 || constant(self.a, t).is_some() {
             return;
         }
-        // The type of an iteration says what is gone through, which may take another object.
-        if *self.src.op(v) == Op::IterInit || self.is_record(v) {
+        // The type of an iteration says what is gone through, which may take another object. A method that isn't read
+        // until it's called has no value yet.
+        if *self.src.op(v) == Op::IterInit || self.is_record(v) || self.unread.contains(&v) {
             return;
         }
         let x = self.raw(v);
@@ -620,6 +704,7 @@ impl<'a> Low<'a> {
         let shape = |&o: &Obj| match self.a.obj(o).kind {
             OKind::Array => Some(self.l.elem(o).array()),
             OKind::Typed(k) => Some(shape::TYPED + k as u32),
+            OKind::Proxy => Some(shape::PROXY),
             _ => self.l.shape.get(&o).copied().filter(|_| self.l.stable(self.a, o)),
         };
         let list: Option<Vec<u32>> = t.objs.list().iter().map(shape).collect();
@@ -632,9 +717,23 @@ impl<'a> Low<'a> {
                 self.e(Op::A(Alu::Or), &[ok, is], Rep::Bool)
             });
         }
+        // A text that can only be one of a few is that name itself.
+        let mut named = self.k(1, Rep::Bool);
+        if t.may(STR) && !t.strs.any() && t.strs.list().len() < 20 {
+            let r = self.conv(x, Rep::Ref);
+            named = t.strs.list().iter().fold(self.k(0, Rep::Bool), |ok, &n| {
+                let n = self.known(Known::Str(n), Rep::Ref);
+                let is = self.cmp(Cc::Eq, r, n);
+                self.e(Op::A(Alu::Or), &[ok, is], Rep::Bool)
+            });
+        }
         let n = &t.num;
         let what = t.k as i64 | (n.int as i64) << 16 | (n.nan as i64) << 17 | (n.nz as i64) << 18;
-        let (what, lo, hi, shaped) = (self.i(what), self.f(n.lo), self.f(n.hi), self.conv(shaped, Rep::I32));
+        let (what, lo, hi) = (self.i(what), self.f(n.lo), self.f(n.hi));
+        let (shaped, named) = (self.conv(shaped, Rep::I32), self.conv(named, Rep::I32));
+        let named = self.aluk(Alu::Shl, named, 1);
+        let shaped = self.alu(Alu::Or, shaped, named);
+        let shaped = if t.strs == crate::ty::Set::Numbers { self.aluk(Alu::Or, shaped, 4) } else { shaped };
         let (f, v) = (self.i(self.f as i64), self.i(v as i64));
         self.rt(Rt::check_type, &[x, what, lo, hi, shaped, f, v]);
     }
@@ -650,6 +749,8 @@ impl<'a> Low<'a> {
         }
         let entry = &self.entry;
         self.phis.retain(|p| live.contains(&entry[&p.2]));
+        let lacks = self.lacking.iter().any(|x| self.out.blocks.iter().any(|b| b.insts.contains(x)));
+        assert!(!lacks || !self.errors.is_empty(), "{} uses a value that was never lowered\n{}", self.src.name, self.src.dump(&|a| self.a.p.atoms.get(a)));
     }
     fn fill_phis(&mut self) {
         for (v, x, b) in std::mem::take(&mut self.phis) {
@@ -755,8 +856,49 @@ impl<'a> Low<'a> {
         if self.fused[v as usize] {
             return;
         }
+        if let Some(what) = self.a.stopped(self.f, v, None) {
+            return self.unsupported(what);
+        }
+        if !fixed && self.uses[v as usize] > 0 && self.a.makes_name(self.f, v) {
+            return self.few_texts(v);
+        }
+        self.usual(v);
+    }
+    /// What an instruction does by itself.
+    fn usual(&mut self, v: V) {
+        if self.at_proxy(v) {
+            return;
+        }
+        let op = self.src.op(v).clone();
+        let a: SmallVec<[V; 3]> = self.src.insts[v as usize].a.clone();
+        let t = self.ty(v);
+        let fixed = constant(self.a, t).is_some();
         match op {
-            Op::Num(_) | Op::Str(_) | Op::Undef | Op::Null | Op::Bool(_) | Op::Empty | Op::Builtin(_) => {}
+            Op::Num(_) | Op::Str(_) | Op::Sym(_) | Op::Undef | Op::Null | Op::Bool(_) | Op::Empty | Op::Builtin(_) => {}
+            Op::Stop(what) if a.len() == 1 => {
+                for &o in self.objs(a[0]).iter().filter(|&&o| self.a.looks(o)) {
+                    let x = self.raw(a[0]);
+                    let (_, s, _) = self.any_shape(x);
+                    let ok = self.cmpk(Cc::Ne, s, self.l.shape[&o] as i64);
+                    let bad = self.unless(ok, true);
+                    let good = self.cur;
+                    self.start(bad);
+                    self.give_up(&format!("{} isn't supported yet", self.a.p.atoms.get(what)));
+                    self.start(good);
+                }
+            }
+            Op::Stop(what) => {
+                if constant(self.a, self.ty(a[0])) != constant(self.a, self.ty(a[1])) {
+                    let (x, y) = (self.raw(a[0]), self.get(a[1], Rep::Loose));
+                    let x = self.conv(x, Rep::Loose);
+                    let same = self.cmp(Cc::Eq, x, y);
+                    let bad = self.unless(same, true);
+                    let good = self.cur;
+                    self.start(bad);
+                    self.give_up(&format!("{} isn't supported yet", self.a.p.atoms.get(what)));
+                    self.start(good);
+                }
+            }
             Op::Copy => self.alias(v, a[0]),
             Op::CheckInit(name) => {
                 if self.ty(a[0]).may(EMPTY) {
@@ -800,8 +942,9 @@ impl<'a> Low<'a> {
             Op::Capture(i) => {
                 let env = self.param(0);
                 let p = self.ptr(env);
-                let (off, s) = self.l.caps[self.f as usize].0[i as usize];
-                let x = self.ld(s.mt(), p, off, Alias::Cap(self.f, i as u32), s.rep());
+                let f = self.a.origin(self.f);
+                let (off, s) = self.l.caps[f as usize].0[i as usize];
+                let x = self.ld(s.mt(), p, off, Alias::Cap(f, i as u32), s.rep());
                 self.set(v, x);
             }
             // Without a closure of its own it only calls itself, which takes none.
@@ -834,6 +977,14 @@ impl<'a> Low<'a> {
                 let p = self.vm();
                 self.st(s.slot.mt(), p, s.off, Alias::Global(g), x);
             }
+            Op::Hoist(g) => {
+                if self.a.early.contains(&g) {
+                    let s = self.l.globals[g as usize];
+                    let x = self.known(Known::Odd(abi::UNDEF), s.slot.rep());
+                    let p = self.vm();
+                    self.st(s.slot.mt(), p, s.off, Alias::Global(g), x);
+                }
+            }
             Op::NoName(n) => {
                 let n = self.atom(n);
                 self.rt(Rt::throw_undeclared, &[n]);
@@ -845,6 +996,7 @@ impl<'a> Low<'a> {
             Op::GetElem | Op::SetElem | Op::DefElem | Op::NewArr | Op::ArrPush | Op::ArrSpread | Op::Items | Op::Rest(_) => self.array_op(v, &op, &a),
             Op::IterInit | Op::IterDone | Op::IterValue | Op::IterTake | Op::IterRest | Op::IterClose | Op::IterFail | Op::IterThrow | Op::IterReturn | Op::IterResult | Op::ForInKeys | Op::ForInHas => self.iterate(v, &op, &a),
             Op::Frame(_) | Op::Keep(_) | Op::Take(_) | Op::Begin | Op::Fail | Op::Busy => self.generator(v, &op, &a),
+            Op::Ask(..) | Op::Answer(_) | Op::Refuse | Op::Asked | Op::First(_) | Op::FirstMode | Op::Got(_) => self.stream(v, &op, &a),
             Op::NewPromise | Op::Resolve | Op::Reject | Op::Ready | Op::Settled | Op::Park(_) | Op::Sent(_) | Op::Step | Op::May => self.promise(v, &op, &a),
             Op::Closure(_) | Op::Class(_) | Op::Call | Op::CallSpread | Op::New | Op::NewSpread | Op::SuperCall | Op::SuperForward | Op::SuperSpread | Op::Regex(..) => self.call_op(v, &op, &a),
             op => self.unsupported(&format!("{op:?}")),
@@ -946,7 +1098,7 @@ impl<'a> Low<'a> {
     /// Follows a store into an object that may have survived a collection.
     fn barrier(&mut self, p: V, off: i32, t: &Ty) {
         // Values that aren't in the heap need no record.
-        if t.may(STR | OBJ | SYM | BIG) && constant(self.a, t).is_none() && !(t.only(STR | NUM | BOOL | NULLISH) && !t.strs.any()) {
+        if t.may(STR | OBJ | SYM | BIG) && constant(self.a, t).is_none() && !t.few_names() {
             self.e(Op::Barrier(off), &[p], Rep::None);
         }
     }

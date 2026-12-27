@@ -143,7 +143,25 @@ fn factors(f: &mut Func) {
     }
 }
 
-fn fuse(f: &mut Func) {
+// See LLP 0038.022 §2 — a select can use the flags of a single-use mask.
+fn test(f: &Func, n: &[u32], c: V) -> Option<(Cc, i64, V)> {
+    let &Op::CmpK(k @ (Cc::Eq | Cc::Ne), Rep::I32, 0) = f.op(c) else { return None };
+    let a = f.args(c)[0];
+    let &Op::AK(Alu::And, mask) = f.op(a) else { return None };
+    if n[c as usize] != 1 || n[a as usize] != 1 || f.rep(a) != Rep::I32 || !(mask as u32).is_power_of_two() {
+        return None;
+    }
+    let sense = if k == Cc::Ne { Cc::Has } else { Cc::Lacks };
+    Some((sense, mask, f.args(a)[0]))
+}
+
+// See LLP 0038.026 §2 — CSINC adds one to the second choice in the result width.
+fn increment(f: &Func, n: &[u32], rep: Rep, y: V) -> bool {
+    matches!(rep, Rep::I32 | Rep::I64) && n[y as usize] == 1 && f.rep(y) == rep
+        && f.op(y) == &Op::AK(Alu::Add, 1) && f.rep(f.args(y)[0]) == rep
+}
+
+fn fuse(f: &mut Func, testbit: bool, csinc: bool) {
     let n = uses(f);
     for b in 0..f.blocks.len() {
         // A comparison is repeated rather than kept, unless that would keep its operands instead.
@@ -173,13 +191,22 @@ fn fuse(f: &mut Func) {
                 Op::Sel => {
                     let (c, x, y) = (i.a[0], i.a[1], i.a[2]);
                     let k = f.insts[c as usize].clone();
+                    if let Op::CmpK(cc, r, m) = k.op {
+                        let bit = if testbit { test(f, &n, c) } else { None };
+                        let (sense, mask, q) = bit.unwrap_or((cc, m, k.a[0]));
+                        let inc = csinc && increment(f, &n, i.rep, y);
+                        let last = if inc { f.args(y)[0] } else { y };
+                        let t = &mut f.insts[v as usize];
+                        t.op = Op::SelCmpK(sense, r, mask, inc);
+                        t.a = smallvec![q, x, last];
+                        continue;
+                    }
                     let mut set = |op: Op, a: &[V]| {
                         f.insts[v as usize].op = op;
                         f.insts[v as usize].a = a.into();
                     };
                     match k.op {
                         Op::Cmp(c, r) => set(Op::SelCmp(c, r), &[k.a[0], k.a[1], x, y]),
-                        Op::CmpK(c, r, n) => set(Op::SelCmpK(c, r, n), &[k.a[0], x, y]),
                         Op::Tag(t) => set(Op::SelTag(t), &[k.a[0], x, y]),
                         _ => {}
                     }
@@ -224,7 +251,7 @@ fn reads_low(f: &Func, v: V, k: usize) -> bool {
         Op::Cmp(_, r) | Op::CmpK(_, r, _) => narrow(*r),
         Op::Sel => k == 0 || mine,
         Op::SelCmp(_, r) => if k < 2 { narrow(*r) } else { mine },
-        Op::SelCmpK(_, r, _) => if k == 0 { narrow(*r) } else { mine },
+        Op::SelCmpK(_, r, ..) => if k == 0 { narrow(*r) } else { mine },
         Op::SelTag(_) => k > 0 && mine,
         Op::All(l) => chain_reads_low(l, k) == Some(true),
         Op::SelAll(l) => chain_reads_low(l, k).unwrap_or(mine),
@@ -707,13 +734,13 @@ fn sink(f: &mut Func) {
     }
 }
 
-pub fn prep(f: &mut Func) {
+pub fn prep(f: &mut Func, testbit: bool, csinc: bool) {
     joins(f);
     f.cleanup();
     passages(f);
     chains(f);
     factors(f);
-    fuse(f);
+    fuse(f, testbit, csinc);
     rename(f);
     sweep(f);
     catch_phis(f);

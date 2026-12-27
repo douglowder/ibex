@@ -1,5 +1,6 @@
 //! Arrays and typed arrays.
 
+use super::among::Among;
 use super::objects::Key;
 use super::tables::Name;
 use super::*;
@@ -51,6 +52,41 @@ impl<'a> Low<'a> {
             out = Some(e);
         }
         out
+    }
+    /// The shape that arrays laid out like this are made with.
+    fn kind_shape(&self, o: Obj) -> Option<u32> {
+        match self.a.obj(o).kind {
+            OKind::Array => Some(self.l.elem(o).array()),
+            OKind::Typed(k) if k < 9 => Some(abi::shape::TYPED + k as u32),
+            _ => None,
+        }
+    }
+    /// If a value is one of a few kinds of arrays, whether it is of the first kind, and its type for either answer.
+    pub(super) fn array_kinds(&mut self, base: V) -> Option<(V, Ty, Ty)> {
+        let b = self.ty(base).clone();
+        if !b.only(OBJ) || b.objs.any() {
+            return None;
+        }
+        let kinds: Vec<u32> = b.objs.list().iter().map(|&o| self.kind_shape(o)).collect::<Option<_>>()?;
+        let first = *kinds.first()?;
+        let mut all = kinds.clone();
+        all.sort();
+        all.dedup();
+        if !(2..=4).contains(&all.len()) {
+            return None;
+        }
+        let part = |same: bool| {
+            let mut t = b.clone();
+            t.objs = b.objs.filter(|o| (self.kind_shape(o) == Some(first)) == same);
+            t
+        };
+        let (x, y) = (part(true), part(false));
+        // Each part has to be laid out in one way, or this would ask again and learn nothing.
+        self.elems_of(x.objs.list())?;
+        let r = self.get(base, Rep::Ref);
+        let p = self.ptr(r);
+        let s = self.ld(Mt::W, p, abi::H_SHAPE, Alias::Shape, Rep::I32);
+        Some((self.cmpk(Cc::Eq, s, first as i64), x, y))
     }
     pub(super) fn len(&mut self, p: V, e: Elems) -> V {
         let n = self.ld(Mt::W, p, abi::ARR_LEN, Alias::ArrLen(e.class()), Rep::I32);
@@ -154,7 +190,8 @@ impl<'a> Low<'a> {
     /// and might be missing.
     fn number(&mut self, base: V, k: V) -> Option<V> {
         let (b, kt) = (self.ty(base), self.ty(k));
-        let split = kt.may(NUM) && !kt.only(NUM) && (self.elems(base).is_some() || b.only(STR) || self.dictionaries(base));
+        let arrays = b.only(OBJ) && !b.objs.any() && !b.objs.list().is_empty() && b.objs.list().iter().all(|&o| self.kind_shape(o).is_some());
+        let split = kt.may(NUM) && !kt.only(NUM) && (arrays || self.elems(base).is_some() || b.only(STR) || self.dictionaries(base));
         split.then(|| self.is_kind(k, NUM))
     }
     fn elem(&mut self, v: V, base: V, k: V) -> V {
@@ -208,15 +245,21 @@ impl<'a> Low<'a> {
                             return s.rt(Rt::arr_changed, &[]);
                         }
                         if kt.num.position() || !s.objs(base).iter().any(|&o| s.a.obj(o).beside) {
-                            return s.known(Known::Odd(abi::UNDEF), rep);
+                            return s.missing(rep);
                         }
                         let (x, y) = (s.raw(base), s.raw(k));
                         s.rt(Rt::get_elem, &[x, y])
                     },
                 );
             }
+            if let Some((is, x, y)) = self.array_kinds(base) {
+                return self.either(is, rep, |s| s.with(base, x, |s| s.elem(v, base, k)), |s| s.with(base, y, |s| s.elem(v, base, k)));
+            }
+            if let Some((is, x, y)) = self.among(base, Among::Array, None) {
+                return self.either(is, rep, |s| s.with(base, x, |s| s.elem(v, base, k)), |s| s.with(base, y, |s| s.elem(v, base, k)));
+            }
             if b.only(OBJ) && !b.objs.any() && b.objs.list().iter().all(|&o| self.a.no_numbers(o)) {
-                return self.known(Known::Odd(abi::UNDEF), rep);
+                return self.missing(rep);
             }
             if b.only(STR) {
                 let r = self.get(base, Rep::Ref);
@@ -235,31 +278,46 @@ impl<'a> Low<'a> {
                         let c = s.char_at(r, i);
                         s.char_text(c)
                     },
-                    |s| s.known(Known::Odd(abi::UNDEF), rep),
+                    |s| s.missing(rep),
                 );
             }
         }
-        if self.dictionaries(base) && kt.may(NUM | STR) {
-            if kt.only(NUM) || kt.only(STR) {
-                return self.dict_get(base, Name::At(k), rep);
-            }
-            let is = self.is_kind(k, STR);
-            return self.either(is, rep, |s| s.with(k, kt.keep(STR), |s| s.elem(v, base, k)), |s| s.with(k, kt.drop(STR), |s| s.elem(v, base, k)));
+        if let Some(n) = self.one_name(kt) {
+            self.get_prop(v, base, n);
+            let x = if self.dead { NONE } else { self.get(v, rep) };
+            self.val[v as usize] = NONE;
+            return x;
+        }
+        if self.dictionaries(base) && kt.may(NUM | STR | SYM) {
+            let Some(first) = self.key_kind(kt) else { return self.dict_get(base, Name::At(k), rep) };
+            let is = self.is_kind(k, first);
+            return self.either(is, rep, |s| s.with(k, kt.keep(first), |s| s.elem(v, base, k)), |s| s.with(k, kt.drop(first), |s| s.elem(v, base, k)));
         }
         if let Some(x) = self.named(v, base, k) {
             return x;
         }
-        if self.some_named(kt) {
-            let is = self.is_kind(k, STR);
-            return self.either(is, rep, |s| s.with(k, kt.keep(STR), |s| s.elem(v, base, k)), |s| s.with(k, kt.drop(STR), |s| s.elem(v, base, k)));
+        if let Some(first) = self.some_named(kt) {
+            let is = self.is_kind(k, first);
+            return self.either(is, rep, |s| s.with(k, kt.keep(first), |s| s.elem(v, base, k)), |s| s.with(k, kt.drop(first), |s| s.elem(v, base, k)));
+        }
+        if let Some(x) = self.elem_elsewhere(base, k, rep) {
+            return x;
         }
         let (x, y) = (self.raw(base), self.raw(k));
         let z = self.rt(if kt.few_names() { Rt::get_elem } else { Rt::get_any }, &[x, y]);
         self.conv(z, rep)
     }
-    /// Is a key one of a few names or something else, such as a missing element?
-    fn some_named(&self, kt: &Ty) -> bool {
-        kt.may(STR) && !kt.only(STR) && !kt.strs.any()
+    /// The name that a key always is, if that isn't a number.
+    fn one_name(&self, kt: &Ty) -> Option<Atom> {
+        match constant(self.a, kt)? {
+            Known::Sym(n) => Some(n),
+            Known::Str(n) => Some(n).filter(|&n| !self.a.p.atoms.is_numeric(n)),
+            _ => None,
+        }
+    }
+    /// Is a key one of a few names or something else, such as a missing element? Then which kind of name.
+    fn some_named(&self, kt: &Ty) -> Option<u16> {
+        self.key_kind(&if kt.strs.any() { kt.drop(STR) } else { kt.clone() }).filter(|&x| !kt.only(x) && !(x == SYM && kt.syms.any()))
     }
     fn set_elem(&mut self, base: V, k: V, val: V, define: bool) {
         let (kt, t) = (self.ty(k), self.ty(val));
@@ -332,28 +390,39 @@ impl<'a> Low<'a> {
                 return;
             }
         }
-        if self.dictionaries(base) && kt.may(NUM | STR) {
-            if kt.only(NUM) || kt.only(STR) {
-                return self.dict_set(base, Name::At(k), val, define);
+        if kt.only(NUM) {
+            if let Some((is, x, y)) = self.array_kinds(base) {
+                let put = |s: &mut Self| {
+                    s.set_elem(base, k, val, define);
+                    NONE
+                };
+                self.either(is, Rep::None, |s| s.with(base, x, put), |s| s.with(base, y, put));
+                return;
             }
-            let is = self.is_kind(k, STR);
+        }
+        if let Some(n) = self.one_name(kt) {
+            return self.set_prop(base, n, val, define);
+        }
+        if self.dictionaries(base) && kt.may(NUM | STR | SYM) {
+            let Some(first) = self.key_kind(kt) else { return self.dict_set(base, Name::At(k), val, define) };
+            let is = self.is_kind(k, first);
             let put = |s: &mut Self| {
                 s.set_elem(base, k, val, define);
                 NONE
             };
-            self.either(is, Rep::None, |s| s.with(k, kt.keep(STR), put), |s| s.with(k, kt.drop(STR), put));
+            self.either(is, Rep::None, |s| s.with(k, kt.keep(first), put), |s| s.with(k, kt.drop(first), put));
             return;
         }
         if self.set_named(base, k, val, define) {
             return;
         }
-        if self.some_named(kt) {
-            let is = self.is_kind(k, STR);
+        if let Some(first) = self.some_named(kt) {
+            let is = self.is_kind(k, first);
             let put = |s: &mut Self| {
                 s.set_elem(base, k, val, define);
                 NONE
             };
-            self.either(is, Rep::None, |s| s.with(k, kt.keep(STR), put), |s| s.with(k, kt.drop(STR), put));
+            self.either(is, Rep::None, |s| s.with(k, kt.keep(first), put), |s| s.with(k, kt.drop(first), put));
             return;
         }
         let (x, y, z) = (self.raw(base), self.raw(k), self.raw(val));
@@ -471,13 +540,13 @@ impl<'a> Low<'a> {
             Op::GetElem => self.get_elem(v, a[0], a[1]),
             Op::SetElem => {
                 self.guard_elem(a[0], a[1]);
-                self.set_elem(a[0], a[1], a[2], false);
+                self.checked(v, [a[0], a[1], a[2]], |s| s.set_elem(a[0], a[1], a[2], false));
             }
             Op::DefElem => self.set_elem(a[0], a[1], a[2], true),
             // It begins as a copy of another array, which is made then.
             Op::NewArr if self.begins_as(v).is_some() => {}
             Op::NewArr => {
-                let o = self.a.site(self.f, v, 0).unwrap();
+                let o = self.site(v, 0).unwrap();
                 let slot = self.l.elem(o);
                 let items: Vec<V> = a.iter().map(|&x| self.get(x, slot.rep())).collect();
                 let r = self.new_array(self.l.class(o), slot, &items);
@@ -494,7 +563,7 @@ impl<'a> Low<'a> {
                 let after = self.src.b(self.from).insts.iter().skip_while(|&&x| x != v).filter(|&&x| self.src.op(x) == &Op::ArrPush && self.src.args(x)[0] == a[0]);
                 let more = self.i(after.count() as i64);
                 if self.begins_as(a[0]) == Some(v) {
-                    let slot = self.l.elem(self.a.site(self.f, a[0], 0).unwrap());
+                    let slot = self.l.elem(self.site(a[0], 0).unwrap());
                     if self.has_table(a[1]) {
                         let r = self.items(v, a[1], slot, more);
                         return self.set(a[0], r);
@@ -529,17 +598,18 @@ impl<'a> Low<'a> {
             }
             Op::Items if self.a.only_arrays(self.ty(a[0])) => self.alias(v, a[0]),
             Op::Items if self.has_table(a[0]) => {
-                let (slot, none) = (self.l.elem(self.a.site(self.f, v, 0).unwrap()), self.i(0));
+                let (slot, none) = (self.l.elem(self.site(v, 0).unwrap()), self.i(0));
                 let r = self.items(v, a[0], slot, none);
                 self.set(v, r);
             }
             Op::Items => {
-                let o = self.a.site(self.f, v, 0).unwrap();
+                let o = self.site(v, 0).unwrap();
                 let r = self.new_array(self.l.class(o), self.l.elem(o), &[]);
                 let (x, what, said) = (self.raw(a[0]), self.i(self.pairs(v) << 8 | 1), self.said());
                 self.rt(Rt::arr_push_all, &[r, x, what, said]);
                 self.set(v, r);
             }
+            Op::Rest(_) if self.l.sigs[self.f as usize].counted => {}
             Op::Rest(_) => {
                 let n = self.out.params.len() - 1;
                 let x = self.param(n);

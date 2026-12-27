@@ -5,7 +5,7 @@
 //!
 //! @ref LLP 0038#5-memory — sticky marks, free-line runs and conservative roots
 
-use crate::sys;
+use crate::{map, sys};
 use crate::vm::*;
 use alloc::vec::Vec;
 use ibex4_abi::{self as abi, Kind, META_NEEDS_BARRIER, META_OLD, Store, sh, shape, vm as at};
@@ -19,8 +19,19 @@ const WORDS: usize = (BLOCK / 512) as usize;
 const BIG: u32 = 2 << 30;
 const BIG_MIN: u32 = 8 << 10;
 const PAGE: u32 = 16 << 10;
-const NURSERY: u32 = 4 << 20;
-const MIN_HEAP: usize = 64 << 20;
+/// How much a program allocates between two collections: this many times what survived the last one, within these limits.
+/// Then collecting takes a few hundredths of the time, and a program that keeps little stays in the caches.
+const NURSERY: usize = 32;
+const MIN_NURSERY: usize = 4 << 20;
+const MAX_NURSERY: usize = 32 << 20;
+const MIN_HEAP: usize = 8 << 20;
+/// Shorter runs of free lines than this stay empty until the next full collection: starting one takes about as long as
+/// filling it.
+const MIN_RUN: usize = 4;
+/// About how many runs can be started in the time of a full collection that finds nothing alive. It takes twice that for
+/// each `LIVE` bytes that are.
+const FULL: usize = 5_000;
+const LIVE: usize = 1 << 20;
 const OLD: u32 = META_OLD | META_NEEDS_BARRIER;
 /// New storage keeps the room in front of it, in bytes, above the flags of its header, times this.
 const ROOM: u32 = 2;
@@ -51,9 +62,13 @@ pub struct Gc {
     /// Where the search for free lines continues.
     block: u32,
     line: u32,
-    /// Bytes handed out since the last collection, and the runs they came in.
+    /// Bytes handed out since the last collection, and the runs they came in, in order.
     since: u32,
+    nursery: u32,
     runs: Vec<(R, R)>,
+    /// How many more runs than blocks there were since the last full collection, and how many are worth another one.
+    pieces: usize,
+    patience: usize,
     end: R,
     /// Is the current run long enough for any object that isn't large?
     long: bool,
@@ -65,6 +80,8 @@ pub struct Gc {
     full: bool,
     remembered: Vec<R>,
     work: Vec<R>,
+    /// Tables whose entries keep their values alive only as long as something else does that for their keys.
+    weak: Vec<R>,
     /// References that the runtime's own tables have gained since the last collection.
     pub fresh: Vec<R>,
     bigs: Vec<Big>,
@@ -88,7 +105,10 @@ impl Gc {
             block: 0,
             line: 0,
             since: 0,
+            nursery: MIN_NURSERY as u32,
             runs: Vec::new(),
+            pieces: 0,
+            patience: FULL,
             end: 0,
             long: false,
             spares: Vec::new(),
@@ -97,6 +117,7 @@ impl Gc {
             full: false,
             remembered: Vec::new(),
             work: Vec::new(),
+            weak: Vec::new(),
             fresh: Vec::new(),
             bigs: Vec::new(),
             big_end: BIG,
@@ -236,7 +257,7 @@ fn slow(vm: Vm, n: u32) -> R {
     if n > BIG_MIN {
         return big(vm, n);
     }
-    if g.since >= NURSERY || g.stress != Stress::Off {
+    if g.since >= g.nursery || g.stress != Stress::Off {
         collect(vm, false);
     }
     let rest = vm.d(at::LIMIT).saturating_sub(vm.d(at::ALLOC));
@@ -275,7 +296,6 @@ fn spare(vm: Vm, n: u32) -> R {
         if g.stress != Stress::Off {
             unsafe { core::ptr::write_bytes(vm.at(s), 0xA5, BLOCK as usize) };
         }
-        g.runs.push((s, s + BLOCK));
         g.since += BLOCK;
         // No object ends where the next block starts. It would look like the last one of a run that starts there.
         g.spare = (s, s + BLOCK - 8);
@@ -288,7 +308,7 @@ fn spare(vm: Vm, n: u32) -> R {
 fn big(vm: Vm, n: u32) -> R {
     let g = &mut vm.s().gc;
     let n = n.div_ceil(PAGE) * PAGE;
-    if g.since >= NURSERY || g.stress != Stress::Off {
+    if g.since >= g.nursery || g.stress != Stress::Off {
         collect(vm, false);
     }
     g.since = g.since.saturating_add(n);
@@ -358,6 +378,9 @@ fn next_run(vm: Vm) {
         }
         let j = next_line(lines, i + 1, false);
         g.line = j as u32;
+        if j - i < MIN_RUN && g.stress == Stress::Off {
+            continue;
+        }
         let base = abi::HEAP + g.block * BLOCK;
         let (s, e) = (base + i as u32 * LINE, base + j as u32 * LINE);
         if g.stress != Stress::Off {
@@ -390,12 +413,16 @@ pub fn size(vm: Vm, r: R) -> u32 {
         Kind::Str2 => abi::str_size(2 * n),
         Kind::Elem => (r + abi::ELEM_DATA + n * elem_size(s)).next_multiple_of(8) - r,
         Kind::Extra => 16 + 8 * n,
-        Kind::Table => crate::map::table_size(n),
+        Kind::Table => map::table_size(n),
         _ => vm.get::<u16>(record(s) + sh::SIZE) as u32,
     }
 }
 fn elem_size(s: u32) -> u32 {
-    if matches!(s, shape::ELEM_RAW4 | shape::ELEM_REF) { 4 } else { 8 }
+    match s {
+        shape::ELEM_RAW4 | shape::ELEM_REF => 4,
+        shape::ELEM_BYTES => 1,
+        _ => 8,
+    }
 }
 
 pub fn remember(vm: Vm, r: R) {
@@ -437,6 +464,7 @@ fn mark(vm: Vm, g: &mut Gc, r: R) {
 fn is_raw(vm: Vm, r: R) -> bool {
     match vm.shape(r) {
         shape::STR1 | shape::STR2 => !crate::text::shares(vm, r),
+        shape::ELEM_BYTES => vm.w(r + abi::ELEM_BUFFER) == 0,
         s => matches!(s, shape::ELEM_RAW4 | shape::ELEM_RAW8 | shape::CELL_RAW),
     }
 }
@@ -452,7 +480,35 @@ fn mark_value(vm: Vm, g: &mut Gc, v: V) {
 }
 /// Marks everything an object refers to.
 fn scan(vm: Vm, g: &mut Gc, r: R) {
+    if vm.shape(r) == shape::WEAK {
+        g.weak.push(r);
+        return mark(vm, g, vm.w(r + abi::TABLE_MOVED));
+    }
     each(vm, g, r, mark);
+}
+/// Marks what the entries of weak tables keep alive, and drops the other entries. All else is marked.
+fn settle(vm: Vm, g: &mut Gc) {
+    let lives = |e: u32| {
+        let k = vm.w(e);
+        k < abi::HEAP || vm.w(k + abi::H_META) & META_OLD != 0
+    };
+    loop {
+        let mut i = 0;
+        while i < g.weak.len() {
+            map::each(vm, g.weak[i], |e| if lives(e) { mark_value(vm, g, vm.d(e + map::VALUE)) });
+            i += 1;
+        }
+        // A value can lead to other keys, and to more such tables.
+        if g.work.is_empty() {
+            break;
+        }
+        while let Some(r) = g.work.pop() {
+            scan(vm, g, r);
+        }
+    }
+    for t in core::mem::take(&mut g.weak) {
+        map::each(vm, t, |e| if !lives(e) { map::erase(vm, t, e) });
+    }
 }
 #[inline(always)]
 fn each(vm: Vm, g: &mut Gc, r: R, see: impl Fn(Vm, &mut Gc, R)) {
@@ -467,13 +523,8 @@ fn each(vm: Vm, g: &mut Gc, r: R, see: impl Fn(Vm, &mut Gc, R)) {
         Kind::Arr => see(vm, g, vm.w(r + abi::ARR_STORE) - abi::ELEM_DATA),
         // One that shares its characters. The others aren't looked into.
         Kind::Str1 | Kind::Str2 => see(vm, g, vm.w(r + abi::STR_OF)),
-        Kind::Typed => {
-            // A view can start anywhere in its storage.
-            let p = vm.w(r + abi::ARR_STORE);
-            if let Some(o) = owner(vm, g, p) {
-                see(vm, g, o);
-            }
-        }
+        Kind::Typed | Kind::Buffer => see(vm, g, vm.w(r + abi::TYPED_OWNER)),
+        Kind::Elem if s == shape::ELEM_BYTES => see(vm, g, vm.w(r + abi::ELEM_BUFFER)),
         Kind::Elem | Kind::Extra => {
             let n = vm.w(r + 8);
             if s == shape::ELEM_REF {
@@ -482,7 +533,7 @@ fn each(vm: Vm, g: &mut Gc, r: R, see: impl Fn(Vm, &mut Gc, R)) {
                 (0..n).for_each(|i| see_value(g, vm.d(r + abi::ELEM_DATA + 8 * i)));
             }
         }
-        Kind::Table => crate::map::table_refs(vm, r, |v| see_value(g, v)),
+        Kind::Table => map::table_refs(vm, r, |v| see_value(g, v)),
         _ => {
             let mut m = vm.d(rec + sh::REFS);
             while m != 0 {
@@ -501,16 +552,6 @@ fn each(vm: Vm, g: &mut Gc, r: R, see: impl Fn(Vm, &mut Gc, R)) {
             (0..anys).for_each(|i| see_value(g, vm.d(at + 8 * i)));
         }
     }
-}
-/// The storage that a pointer into the middle of it belongs to. Views always point into live storage.
-fn owner(vm: Vm, g: &Gc, p: R) -> Option<R> {
-    if p < abi::HEAP {
-        return None;
-    }
-    survivor(vm, g, p).or_else(|| {
-        let i = g.runs.partition_point(|x| x.1 <= p);
-        g.runs.get(i).filter(|x| x.0 <= p).and_then(|x| walk(vm, x.0, x.1, p).ok())
-    })
 }
 /// Checks that a run is a row of objects whose sizes add up.
 fn check(vm: Vm, mut p: R, end: R) {
@@ -621,7 +662,9 @@ pub fn collect(vm: Vm, full: bool) {
         Stress::Always => 256,
         Stress::Check => 4,
     };
-    let full = full || g.live > g.limit || g.count % often == 0;
+    g.pieces += g.runs.len().saturating_sub((g.since / BLOCK) as usize);
+    let full = full || g.live > g.limit || g.pieces > g.patience || g.count % often == 0;
+    let before = g.live;
     close(vm);
 
     // Anything on the stack that could be a reference, or an address in the cage, might be one.
@@ -645,7 +688,9 @@ pub fn collect(vm: Vm, full: bool) {
     consider(vm.d(at::EXC));
     cands.sort_unstable();
     cands.dedup();
-    g.runs.sort_unstable();
+    // Two rows that are in order already.
+    g.runs.extend(g.spares.iter().map(|b| abi::HEAP + b * BLOCK).map(|s| (s, s + BLOCK)));
+    g.runs.sort();
     if g.stress == Stress::Check {
         g.runs.iter().for_each(|&(s, e)| check(vm, s, e));
     }
@@ -696,8 +741,9 @@ pub fn collect(vm: Vm, full: bool) {
         g.full = true;
         // Everything the runtime refers to, and every object from the executable, is a root again.
         s.atoms.each(|r| mark(vm, g, r));
-        s.small.iter().chain(&s.builtins).for_each(|&r| mark(vm, g, r));
+        s.small.iter().chain(&s.builtins).chain(&s.registry).for_each(|&r| mark(vm, g, r));
         s.shapes.iter().for_each(|x| mark(vm, g, x.proto));
+        s.shapes.iter().filter(|x| x.symbols).flat_map(|x| x.names()).for_each(|r| mark(vm, g, r));
         let (mut p, end) = (abi::IMAGE, abi::IMAGE + s.p.image_len);
         while p < end {
             if !is_raw(vm, p) {
@@ -735,6 +781,7 @@ pub fn collect(vm: Vm, full: bool) {
     while let Some(r) = g.work.pop() {
         scan(vm, g, r);
     }
+    settle(vm, g);
     if full {
         (0..g.blocks as usize).for_each(|b| unsafe { (*g.starts.add(b)).fill(0) });
         core::mem::swap(&mut g.starts, &mut g.marks);
@@ -746,7 +793,7 @@ pub fn collect(vm: Vm, full: bool) {
     }
 
     // What the dead large objects took joins the free space on either side of it. Both lists are in order.
-    let mut before = core::mem::take(&mut g.holes).into_iter().peekable();
+    let mut old = core::mem::take(&mut g.holes).into_iter().peekable();
     let free = |g: &mut Vec<(R, u32)>, (at, size): (R, u32)| match g.last_mut() {
         Some(h) if h.0 + h.1 == at => h.1 += size,
         _ => g.push((at, size)),
@@ -755,16 +802,20 @@ pub fn collect(vm: Vm, full: bool) {
     g.bigs.retain(|b| {
         let live = vm.w(b.at + abi::H_META) & META_OLD != 0;
         if !live {
-            while let Some(h) = before.next_if(|h| h.0 < b.page) {
+            while let Some(h) = old.next_if(|h| h.0 < b.page) {
                 free(holes, h);
             }
             free(holes, (b.page, b.size));
         }
         live
     });
-    before.for_each(|h| free(holes, h));
+    old.for_each(|h| free(holes, h));
     if full {
         g.limit = MIN_HEAP.max(2 * g.live);
+        (g.pieces, g.patience) = (0, FULL + 2 * FULL * (g.live / LIVE));
+    } else {
+        // Between two requests hardly anything may survive, so it goes down step by step.
+        g.nursery = (NURSERY * (g.live - before)).clamp(MIN_NURSERY.max(g.nursery as usize / 2), MAX_NURSERY) as u32;
     }
     g.runs.clear();
     (g.block, g.line, g.since) = (0, 0, 0);

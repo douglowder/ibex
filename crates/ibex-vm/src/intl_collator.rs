@@ -81,7 +81,8 @@ pub(crate) fn has_collation(host: &HostEnv) -> bool {
 
 impl Vm {
     /// Replace the collation of the host. The collators that a script already has use the new one.
-    /// `Intl.Collator` itself exists only if there is a collation at the first use of `Intl`.
+    /// `Intl.Collator` itself exists only if there is a collation when the realm creates `Intl`: at
+    /// its first use, or earlier for a realm template, a snapshot or a lockdown.
     pub fn set_host_collation(&mut self, collation: Option<HostCollation>) {
         self.host_env.collation = collation;
         self.state.has_collation = has_collation(&self.host_env).into();
@@ -221,11 +222,15 @@ fn read_args(vm: &mut Vm, roots: usize) -> Result<(Vec<String>, CollatorOptions)
     opt_enum_prop(vm, opts, CLASS, "localeMatcher", |s| {
         matches!(s, "lookup" | "best fit").then_some(())
     })?;
+    let collation = opt_str_prop(vm, opts, "collation")?
+        .map(|name| CollatorOptions::parse_collation(&name))
+        .transpose()
+        .map_err(|e| intl_err_to_vm(vm, e))?;
     Ok((
         locales,
         CollatorOptions {
             search,
-            collation: opt_str_prop(vm, opts, "collation")?,
+            collation,
             numeric: opt_bool_prop(vm, opts, "numeric")?,
             case_first: opt_enum_prop(vm, opts, CLASS, "caseFirst", |s| {
                 CaseFirst::parse(s).map(Some)
@@ -271,13 +276,20 @@ fn root_to_string(vm: &mut Vm, root: usize) -> Result<(), Value> {
     Ok(())
 }
 
+/// What a collator needs for one UTF-16 unit: a copy, and in ICU4X a collation element of 8 bytes.
+const COLLATOR_BYTES_PER_UNIT: usize = 10;
+
+/// A collator does a table lookup for each unit.
+const COLLATOR_UNITS_PER_FUEL: usize = 16;
+
 /// Compare two rooted strings with the collator of `key`, or by their UTF-16 units without one.
 fn compare_strings(vm: &mut Vm, key: &str, left: usize, right: usize) -> Result<Value, Value> {
     let [left, right] = [left, right].map(|root| vm.root_at(root).as_ptr().unwrap());
     // SAFETY: both are string cells, and nothing in this function moves them.
-    let bytes = unsafe {
-        string_parts(&vm.heap, left).0.len() + string_parts(&vm.heap, right).0.len()
-    };
+    let [(a, _, a_count, _), (b, _, b_count, _)] =
+        unsafe { [string_parts(&vm.heap, left), string_parts(&vm.heap, right)] };
+    let bytes = a.len() + b.len();
+    let count = a_count as usize + b_count as usize;
     // The rate of `Array.prototype.join`.
     if bytes >= JOIN_BYTES_PER_FUEL {
         vm.charge_synchronous_fuel((bytes / JOIN_BYTES_PER_FUEL) as u64)
@@ -288,28 +300,38 @@ fn compare_strings(vm: &mut Vm, key: &str, left: usize, right: usize) -> Result<
     if a_wide == b_wide && a == b {
         return Ok(to_value(Ordering::Equal));
     }
-    let units = || {
-        [(a, a_wide), (b, b_wide)].map(|(raw, wide)| {
+    let units = |vm: &Vm| {
+        [left, right].map(|string| {
+            let (raw, wide, ..) = unsafe { string_parts(&vm.heap, string) };
             let mut units = Vec::new();
             append_raw_units(&mut units, raw, wide);
             units
         })
     };
-    let host = &vm.host_env;
-    if !has_collation(host) {
-        let [a, b] = units();
+    if !has_collation(&vm.host_env) {
+        let [a, b] = units(vm);
         return Ok(to_value(a.cmp(&b)));
     }
-    let cache = &mut vm.intl_state.collators.cache;
-    match cache.get_or_rebuild(key, |key| create(host, key)) {
-        Ok(collator) => {
-            let ascii = collator.ascii.filter(|_| !a_wide && !b_wide);
-            let order = ascii.and_then(|ascii| ascii.compare(a, b));
-            Ok(to_value(order.unwrap_or_else(|| {
-                let [a, b] = units();
-                collator.collate.compare(&a, &b)
-            })))
-        }
+    let state = &mut vm.intl_state.collators;
+    let ascii = match state.cache.get_or_rebuild(key, |key| create(&vm.host_env, key)) {
+        Ok(collator) => collator.ascii.filter(|_| !a_wide && !b_wide),
+        Err(e) => return Err(intl_err_to_vm(vm, e)),
+    };
+    if let Some(order) = ascii.and_then(|ascii| ascii.compare(a, b)) {
+        return Ok(to_value(order));
+    }
+    if count > vm.heap.max_heap_bytes / COLLATOR_BYTES_PER_UNIT {
+        vm.state.status = crate::abi::DISPATCH_OOM;
+        return Err(Value::UNDEFINED);
+    }
+    if count >= 4 * COLLATOR_UNITS_PER_FUEL {
+        vm.charge_synchronous_fuel((count / COLLATOR_UNITS_PER_FUEL) as u64)
+            .map_err(|_| Value::UNDEFINED)?;
+    }
+    let [a, b] = units(vm);
+    let state = &mut vm.intl_state.collators;
+    match state.cache.get_or_rebuild(key, |key| create(&vm.host_env, key)) {
+        Ok(collator) => Ok(to_value(collator.collate.compare(&a, &b))),
         Err(e) => Err(intl_err_to_vm(vm, e)),
     }
 }

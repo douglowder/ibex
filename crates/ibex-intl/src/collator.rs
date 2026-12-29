@@ -66,11 +66,24 @@ impl CaseFirst {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CollatorOptions {
     pub search: bool,
+    /// The result of [`CollatorOptions::parse_collation`].
     pub collation: Option<String>,
     pub numeric: Option<bool>,
     pub case_first: Option<CaseFirst>,
     pub sensitivity: Sensitivity,
     pub ignore_punctuation: Option<bool>,
+}
+
+impl CollatorOptions {
+    /// The canonical form of the option `collation`, or an error if it is not a Unicode locale
+    /// extension type.
+    pub fn parse_collation(name: &str) -> Result<String, IntlError> {
+        if is_type(name) {
+            Ok(name.to_ascii_lowercase())
+        } else {
+            Err(IntlError::Range(format!("Invalid collation: {name}")))
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -92,7 +105,6 @@ fn has_collation(language: &str, collation: &str) -> bool {
         "bn" | "es" | "fi" | "kn" | "sv" | "vi" => &["trad"],
         "de" => &["phonebk"],
         "ja" | "ko" => &["unihan"],
-        "ln" => &["phonetic"],
         "si" => &["dict"],
         "zh" => &["pinyin", "stroke", "unihan", "zhuyin"],
         _ => &[],
@@ -120,10 +132,6 @@ impl ResolvedCollatorOptions {
         default_locale: &dyn DefaultLocale,
         opts: CollatorOptions,
     ) -> Result<Self, IntlError> {
-        let collation = opts.collation.map(|name| name.to_ascii_lowercase());
-        if let Some(name) = collation.as_deref().filter(|name| !is_type(name)) {
-            return Err(IntlError::Range(format!("Invalid collation: {name}")));
-        }
         let (locale, _) =
             resolve_locale(requested_locales, default_locale).map_err(IntlError::Range)?;
         let keywords = &locale.extensions.unicode.keywords;
@@ -131,7 +139,7 @@ impl ResolvedCollatorOptions {
         // Another order is only for sorting.
         let sorts = |name: &String| !opts.search && has_collation(language.as_str(), name);
         let (collation, keep_co) = select(
-            collation.filter(sorts),
+            opts.collation.filter(sorts),
             keywords
                 .get(&key!("co"))
                 .map(ToString::to_string)
@@ -389,7 +397,7 @@ mod tests {
             ..Default::default()
         };
         let order = |name: &str| CollatorOptions {
-            collation: Some(name.into()),
+            collation: Some(CollatorOptions::parse_collation(name).unwrap()),
             ..Default::default()
         };
         let search = || CollatorOptions {
@@ -462,10 +470,7 @@ mod tests {
         );
         assert_eq!(resolve("pl", search()).language_tag(), "pl-u-co-search");
         for name in ["", "ab", "phonebook", "a_b", "abc-"] {
-            assert!(
-                ResolvedCollatorOptions::try_new(&[], &"en", order(name)).is_err(),
-                "{name}"
-            );
+            assert!(CollatorOptions::parse_collation(name).is_err(), "{name}");
         }
         for key in [
             "",

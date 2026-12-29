@@ -3,7 +3,7 @@
 
 use ibex_compile::{CompileOptions, compile_source};
 use ibex_vm::host::{Collate, HostCollation, HostLocale};
-use ibex_vm::{HostEnv, Vm, VmConfig, restore_snapshot, save_snapshot};
+use ibex_vm::{HostEnv, Vm, VmConfig, VmError, restore_snapshot, save_snapshot};
 use std::cmp::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -147,6 +147,34 @@ show("");
     }
 }
 
+/// A collator is slow and needs memory outside the heap, but ASCII text does not get to it.
+#[test]
+fn long_texts_use_fuel_and_have_a_limit() {
+    let (collation, log) = host();
+    let cfg = VmConfig { max_heap_bytes: 4 << 20, ..config(Some(collation)) };
+    let mut vm = Vm::new(cfg).unwrap();
+    let mut compare = |first: &str, len: usize| {
+        let before = vm.fuel_spent();
+        let script = format!(
+            r#"const text = "a".repeat({len}); show(("{first}" + text).localeCompare("b" + text));"#
+        );
+        let source = format!("{PRELUDE}{script}");
+        let ibc = compile_source(&source, &CompileOptions::default()).unwrap();
+        let result = vm.run_module(ibc).map(drop);
+        (result, vm.fuel_spent() - before)
+    };
+    let (result, short) = compare("é", 1);
+    result.unwrap();
+    let (result, long) = compare("é", 499);
+    result.unwrap();
+    assert!((62..80).contains(&(long - short)), "{short} {long}");
+    compare("a", 250_000).0.unwrap();
+    assert_eq!(take(&log), "en-US|false|variant|false||false|false compare compare");
+    let (result, _) = compare("é", 250_000);
+    assert!(matches!(result, Err(VmError::OutOfMemory)), "{result:?}");
+    assert_eq!(take(&log), "");
+}
+
 /// The shortcuts of the interpreter compare the UTF-16 units, so they need to know the current host.
 #[test]
 fn shortcuts_follow_the_collation_of_the_host() {
@@ -239,6 +267,7 @@ show(
     resolved("en", { usage: "search", sensitivity: "base", collation: "phonebk" }),
     error("en", null), error("e_n"), error("en", { usage: "x" }), error("en", { localeMatcher: "x" }),
     error("en", { collation: "a" }), error("en", { caseFirst: "x" }), error("en", { sensitivity: "x" }), error("en", 5),
+    error("en", { collation: "a", get numeric() { throw new EvalError(); } }),
 );
 "#,
     );
@@ -246,7 +275,7 @@ show(
         out,
         "true|locale,usage,sensitivity,ignorePunctuation,collation,numeric,caseFirst\
          |de-u-co-phonebk-kn,sort,variant,true,phonebk,true,upper|en,search,base,false,default,false,false\
-         |TypeError|RangeError|RangeError|RangeError|RangeError|RangeError|RangeError|ok"
+         |TypeError|RangeError|RangeError|RangeError|RangeError|RangeError|RangeError|ok|RangeError"
     );
 }
 

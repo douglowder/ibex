@@ -869,7 +869,7 @@ fn call_builtin_inner(
         #[cfg(feature = "intl")]
         BuiltinId::IntlCollator => crate::intl_collator::call(vm, bound_cap, this_val, args),
         #[cfg(feature = "intl")]
-        BuiltinId::IntlLocaleCompare => crate::intl_collator::locale_compare(vm, this_val, args),
+        BuiltinId::StringLocaleCompare => crate::intl_collator::locale_compare(vm, this_val, args),
         other => crate::builtins_extra::call_builtin_extra(vm, other, this_val, args),
     }
 }

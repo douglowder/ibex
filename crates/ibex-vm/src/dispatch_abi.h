@@ -295,6 +295,7 @@ struct VmState {
     StrAppendTip str_append_tips[12];
     /* Bit 0: async context active (1 when set). Bit 31: promise hooks active. */
     uint32_t async_context_flags;
+    uint32_t has_collation; /* Not 0 if `localeCompare` needs a collator. C compares only the UTF-16 units. */
 #ifdef IBEX_SSA_ABI
     const struct AotEditRow *aot_edit_rows;
 #endif

@@ -9,7 +9,7 @@
 use crate::array_generic::JOIN_BYTES_PER_FUEL;
 use crate::builtins::BuiltinId;
 use crate::coerce::{PrimHint, to_primitive, to_string_val};
-use crate::host::HostEnv;
+use crate::host::{HostCollation, HostEnv};
 use crate::intl_bridge::{
     FormatterCache, alloc_instance, alloc_result, def_method, extract_locale_list, instance_key,
     instance_slot, intl_err_to_vm, link_class, opt_bool_prop, opt_enum_prop, opt_str_prop,
@@ -75,8 +75,18 @@ impl DefaultLocale for AskedLocale<'_> {
     }
 }
 
-fn has_collation(host: &HostEnv) -> bool {
+pub(crate) fn has_collation(host: &HostEnv) -> bool {
     cfg!(feature = "collator-data") || host.collation.is_some()
+}
+
+impl Vm {
+    /// Replace the collation of the host. The collators that a script already has use the new one.
+    /// `Intl.Collator` itself exists only if there is a collation at the first use of `Intl`.
+    pub fn set_host_collation(&mut self, collation: Option<HostCollation>) {
+        self.host_env.collation = collation;
+        self.state.has_collation = has_collation(&self.host_env).into();
+        self.intl_state.collators = CollatorState::default();
+    }
 }
 
 /// The order of the UTF-16 units, for a host that cannot create a collator.

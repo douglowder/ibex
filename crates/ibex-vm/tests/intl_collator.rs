@@ -147,6 +147,29 @@ show("");
     }
 }
 
+/// The shortcuts of the interpreter compare the UTF-16 units, so they need to know the current host.
+#[test]
+fn shortcuts_follow_the_collation_of_the_host() {
+    let script = r#"
+const orders = new Set();
+for (let i = 0; i < 100; i++) orders.add("b".localeCompare("C") + "," + ["é", "C", "b"].sort((x, y) => x.localeCompare(y)));
+show(...orders);
+"#;
+    let (sorted, units) = ("-1,b,C,é", "1,C,b,é");
+    let without = if cfg!(feature = "collator-data") { sorted } else { units };
+
+    let mut vm = Vm::new(config(None)).unwrap();
+    let template = vm.capture_realm_template().unwrap();
+    assert_eq!(run(&mut vm, script), without);
+    vm.set_host_collation(Some(host().0));
+    assert_eq!(run(&mut vm, script), sorted);
+    vm.set_host_collation(None);
+    assert_eq!(run(&mut vm, script), without);
+
+    let mut vm = Vm::from_template(&template, config(Some(host().0))).unwrap();
+    assert_eq!(run(&mut vm, script), sorted);
+}
+
 #[cfg(not(feature = "collator-data"))]
 #[test]
 fn there_is_no_collator_without_data() {

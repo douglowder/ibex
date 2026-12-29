@@ -344,6 +344,7 @@ pub struct HostEnv {
     /// When supplied by the host, takes precedence over `default_locale`.
     pub locale: Option<HostLocale>,
     /// When supplied by the host, takes precedence over the compiled collation data.
+    /// Change it later only with `Vm::set_host_collation`.
     #[cfg(feature = "intl")]
     pub collation: Option<HostCollation>,
     /// Local time zone offset in minutes east of UTC (e.g. `0` for UTC, `-480` for UTC-8,

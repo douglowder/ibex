@@ -354,6 +354,10 @@ pub enum BuiltinId {
     /// All methods and getters of `Intl.Locale.prototype`. The bound value selects one.
     #[cfg(feature = "intl")]
     IntlLocaleMember = 417,
+    #[cfg(feature = "intl")]
+    IntlCollator = 418,
+    #[cfg(feature = "intl")]
+    IntlLocaleCompare = 419,
     // ES2024 DataView, Error subclasses, Object.groupBy, Array/TypedArray non-mutating, & external native dispatch (420..=459)
     DataViewCtor = 420,
     DataViewGetBuffer = 421,
@@ -877,6 +881,10 @@ impl BuiltinId {
             416 => Self::IntlLocaleCtor,
             #[cfg(feature = "intl")]
             417 => Self::IntlLocaleMember,
+            #[cfg(feature = "intl")]
+            418 => Self::IntlCollator,
+            #[cfg(feature = "intl")]
+            419 => Self::IntlLocaleCompare,
             420 => Self::DataViewCtor,
             421 => Self::DataViewGetBuffer,
             422 => Self::DataViewGetByteLength,
@@ -1378,7 +1386,7 @@ impl BuiltinId {
             Self::DateSetHours | Self::DateSetUtcHours => 4,
             Self::DateCtor | Self::DateUtc => 7,
             #[cfg(feature = "intl")]
-            Self::IntlGetCanonicalLocales
+            Self::IntlGetCanonicalLocales | Self::IntlLocaleCompare
             | Self::IntlLocaleCtor
             | Self::IntlSupportedLocalesOf
             | Self::IntlListFormatFormat
@@ -1438,11 +1446,10 @@ impl BuiltinId {
             | Self::InvokeHostCap => true,
             Self::InvokeExternalNative => (bound_cap & 0x8000) == 0,
             #[cfg(feature = "intl")]
-            Self::IntlNumberFormatCtor
-            | Self::IntlDateTimeFormatCtor
-            | Self::IntlListFormatCtor
-            | Self::IntlLocaleCtor
-            | Self::IntlPluralRulesCtor => true,
+            Self::IntlNumberFormatCtor | Self::IntlDateTimeFormatCtor | Self::IntlListFormatCtor
+            | Self::IntlLocaleCtor | Self::IntlPluralRulesCtor => true,
+            #[cfg(feature = "intl")]
+            Self::IntlCollator => bound_cap == 0,
             #[cfg(feature = "web-apis")]
             Self::WebApi => matches!(bound_cap, 1 | 4 | 10 | 30 | 40 | crate::web_apis::finalizers::FIRST),
             _ => false,

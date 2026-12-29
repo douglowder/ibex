@@ -1184,6 +1184,7 @@ version = "0.1.0"
 dependencies = [
  "fixed_decimal",
  "icu_calendar",
+ "icu_collator",
  "icu_datetime",
  "icu_decimal",
  "icu_experimental",
@@ -1321,8 +1322,6 @@ dependencies = [
  "ibex-vm",
  "ibex-web-core",
  "ibex-web-data",
- "icu_collator",
- "icu_locale",
  "icu_segmenter",
  "jiff",
  "junction",

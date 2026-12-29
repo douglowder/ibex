@@ -319,7 +319,11 @@ pub fn init_intrinsics(vm: &mut Vm) -> Result<(), OutOfMemory> {
         ("search", BuiltinId::StringSearch),
         ("toString", BuiltinId::StringValueOf),
         ("valueOf", BuiltinId::StringValueOf),
+        // The C and AOT fast paths know only the first id, and compare the UTF-16 units.
+        #[cfg(not(feature = "intl"))]
         ("localeCompare", BuiltinId::StringLocaleCompare),
+        #[cfg(feature = "intl")]
+        ("localeCompare", BuiltinId::IntlLocaleCompare),
         ("isWellFormed", BuiltinId::StringIsWellFormed),
         ("toWellFormed", BuiltinId::StringToWellFormed),
     ] {

@@ -175,7 +175,10 @@ impl ResolvedCollatorOptions {
             locale: kept.to_string(),
             search: opts.search,
             sensitivity: opts.sensitivity,
-            ignore_punctuation: opts.ignore_punctuation.unwrap_or(language.as_str() == "th"),
+            // Thai ignores punctuation only for sorting.
+            ignore_punctuation: opts
+                .ignore_punctuation
+                .unwrap_or(language.as_str() == "th" && !opts.search),
             collation,
             numeric: numeric.unwrap_or(false),
             case_first: case_first.unwrap_or(match language.as_str() {
@@ -464,6 +467,7 @@ mod tests {
             assert_eq!(shown, expected, "{locale}");
         }
         assert!(resolve("th", CollatorOptions::default()).ignore_punctuation);
+        assert!(!resolve("th", search()).ignore_punctuation);
         assert_eq!(
             resolve("de-AT", order("phonebk")).language_tag(),
             "de-AT-u-co-phonebk"
